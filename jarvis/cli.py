@@ -4243,7 +4243,8 @@ def _doctor_mark(check: Any) -> str:
 
 
 INSTALL_UNITS = (("jarvis.service", "systemd/jarvis.service"),
-                  ("jarvis-api.service", "systemd/jarvis-api.service"))
+                  ("jarvis-api.service", "systemd/jarvis-api.service"),
+                  ("jarvis-platform.service", "systemd/jarvis-platform.service"))
 
 
 def _install_project_dir() -> Path:
