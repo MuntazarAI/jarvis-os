@@ -45,6 +45,24 @@ def build_parser() -> argparse.ArgumentParser:
                       help="do not speak the answers")
     plat.add_argument("--json", action="store_true", help="emit JSON")
 
+    osx = sub.add_parser("os", help="the Rust system bridge: status, info, "
+                                    "metrics, processes, services, logs")
+    osx.add_argument("action", nargs="?", default="status",
+                     choices=["status", "info", "metrics", "processes",
+                              "services", "logs", "doctor", "install"])
+    osx.add_argument("--socket", default="",
+                     help="bridge socket (default: the running daemon)")
+    osx.add_argument("--timeout", type=float, default=8.0,
+                     help="seconds to wait for the bridge")
+    osx.add_argument("--limit", type=int, default=0,
+                     help="rows to show (processes, services)")
+    osx.add_argument("--lines", type=int, default=0,
+                     help="log lines to show")
+    osx.add_argument("--source", default="journald",
+                     choices=["journald", "kernel", "syslog"])
+    osx.add_argument("--unit", default="", help="journald unit filter")
+    osx.add_argument("--json", action="store_true", help="emit JSON")
+
     sub.add_parser("status", help="print system status JSON")
     status_parser = sub.add_parser("status-summary",
                                    help="one-line-per-system human status")
@@ -4515,6 +4533,235 @@ def _install_action(args: Any) -> int:
     return 0 if not failed else 1
 
 
+def _human_bytes(value: Any) -> str:
+    """Bytes as GiB/MiB, or '?' when the bridge did not say."""
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return "?"
+    for unit in ("B", "KiB", "MiB", "GiB", "TiB"):
+        if abs(number) < 1024.0 or unit == "TiB":
+            return f"{number:.1f} {unit}" if unit != "B" else f"{number:.0f} B"
+        number /= 1024.0
+    return "?"
+
+
+def _human_uptime(value: Any) -> str:
+    try:
+        seconds = int(float(value))
+    except (TypeError, ValueError):
+        return "?"
+    days, rest = divmod(max(0, seconds), 86400)
+    hours, rest = divmod(rest, 3600)
+    minutes = rest // 60
+    if days:
+        return f"{days}d {hours}h {minutes}m"
+    if hours:
+        return f"{hours}h {minutes}m"
+    return f"{minutes}m"
+
+
+def _os_install() -> int:
+    """Build the Rust bridge and install its user service.
+
+    Kept separate from `jarvis install` on purpose: that command must
+    not fail on a machine without a Rust toolchain.
+    """
+    import shutil as _shutil
+
+    project = Path(__file__).resolve().parent.parent
+    crate = project / "jarvis-os" / "bridge"
+    if _shutil.which("cargo") is None:
+        print("cargo is not installed: the Rust bridge cannot be built.",
+              file=sys.stderr)
+        print("install Rust (https://rustup.rs), then run this again.",
+              file=sys.stderr)
+        return 1
+    if not (crate / "Cargo.toml").exists():
+        print(f"bridge sources not found at {crate}", file=sys.stderr)
+        return 1
+
+    print(f"building the bridge in {crate} ...")
+    import subprocess as _subprocess
+    try:
+        proc = _subprocess.run(["cargo", "build", "--release"],
+                               cwd=str(crate), capture_output=True,
+                               text=True, timeout=1800.0)
+        code = proc.returncode
+        out = (proc.stdout or "") + (proc.stderr or "")
+    except Exception as exc:
+        return _os_fail(f"cargo build failed: {exc}")
+    if code != 0:
+        return _os_fail(out.strip()[-600:])
+
+    binary = crate / "target" / "release" / "jarvis-os-bridge"
+    if not binary.exists():
+        return _os_fail(f"cargo reported success but {binary} is missing")
+
+    unit_dir = Path.home() / ".config" / "systemd" / "user"
+    unit_dir.mkdir(parents=True, exist_ok=True)
+    template = project / "systemd" / "jarvis-os-bridge.service"
+    if not template.exists():
+        return _os_fail(f"unit template missing: {template}")
+    (unit_dir / "jarvis-os-bridge.service").write_text(
+        template.read_text().replace("@PROJECT@", str(project)),
+        encoding="utf-8")
+
+    for cmd in (["systemctl", "--user", "daemon-reload"],
+                ["systemctl", "--user", "enable", "--now",
+                 "jarvis-os-bridge.service"]):
+        code, out = _install_run(cmd)
+        if code != 0:
+            return _os_fail(f"{' '.join(cmd)}: {out.strip()[-400:]}")
+    print(f"installed {binary}")
+    print("service: jarvis-os-bridge.service (user)")
+    print("check it with: jarvis os doctor")
+    return 0
+
+
+def _os_fail(message: str) -> int:
+    print(f"jarvis os install: {message}", file=sys.stderr)
+    return 1
+
+
+def _os_action(args: Any) -> int:
+    """Talk to the Rust bridge. Exit codes are the API.
+
+    `0` means the numbers came from the daemon; `1` means they did not
+    and nothing is printed that could be mistaken for a reading.
+    """
+    import json as _json
+
+    from .os import actions as _actions
+
+    action = str(getattr(args, "action", "status"))
+
+    if action == "install":
+        return _os_install()
+
+    code, payload = _actions.run(
+        action,
+        socket=str(getattr(args, "socket", "") or ""),
+        timeout=float(getattr(args, "timeout", 8.0) or 8.0),
+        limit=int(getattr(args, "limit", 0) or 0) or (
+            20 if action == "processes" else 40),
+        lines=int(getattr(args, "lines", 0) or 0) or 40,
+        source=str(getattr(args, "source", "journald") or "journald"),
+        unit=str(getattr(args, "unit", "") or ""),
+    )
+
+    if bool(getattr(args, "json", False)):
+        print(_json.dumps(payload, indent=2, sort_keys=True))
+        return code
+
+    if code != 0:
+        print(f"jarvis os {action}: {payload.get('error', 'failed')}",
+              file=sys.stderr)
+        if not payload.get("reachable", False):
+            print(f"socket: {payload.get('socket', '')}", file=sys.stderr)
+            print("start it with: systemctl --user start "
+                  "jarvis-os-bridge.service", file=sys.stderr)
+        return code
+
+    if action in ("status", "doctor"):
+        version = payload.get("version") or {}
+        ping = payload.get("ping") or {}
+        print("BRIDGE")
+        print(f"status:   {ping.get('status', 'ok')}")
+        print(f"version:  {version.get('bridge', '?')} "
+              f"(protocol {version.get('protocol', '?')})")
+        print(f"socket:   {payload.get('socket', '')}")
+        if action == "doctor":
+            print("verification: verified")
+        return 0
+
+    if action == "info":
+        system = payload.get("system") or {}
+        cpu = payload.get("cpu") or {}
+        memory = payload.get("memory") or {}
+        print("SYSTEM")
+        print(f"host:     {system.get('hostname') or '?'}")
+        print(f"kernel:   {system.get('kernel') or system.get('kernel_version') or '?'}")
+        print(f"os:       {system.get('os_release', '?')}")
+        print(f"arch:     {system.get('architecture', '?')}")
+        uptime = payload.get("uptime") or {}
+        print(f"uptime:   {_human_uptime(uptime.get('uptime_seconds', 0))}")
+        print(f"cpu:      {cpu.get('model_name', '?')} "
+              f"({cpu.get('cores', '?')} cores)")
+        print(f"memory:   {_human_bytes(memory.get('available_bytes', 0))} "
+              f"free of {_human_bytes(memory.get('total_bytes', 0))}")
+        return 0
+
+    if action == "metrics":
+        cpu = payload.get("cpu") or {}
+        memory = payload.get("memory") or {}
+        storage = payload.get("storage") or {}
+        print("METRICS")
+        usage = cpu.get("average", cpu.get("usage_percent", "?"))
+        try:
+            usage = f"{float(usage):.1f}"
+        except (TypeError, ValueError):
+            usage = "?"
+        print(f"cpu:      {usage}%")
+        used = memory.get("used_bytes", 0)
+        total = memory.get("total_bytes", 0)
+        print(f"memory:   {_human_bytes(used)} of {_human_bytes(total)}")
+        filesystems = storage.get("filesystems") or []
+        if filesystems:
+            root = next((fs for fs in filesystems
+                         if fs.get("mount_point") == "/"), filesystems[0])
+            print(f"storage:  {_human_bytes(root.get('used_bytes', 0))} of "
+                  f"{_human_bytes(root.get('total_bytes', 0))} on "
+                  f"{root.get('mount_point', '/')}")
+        temperature = payload.get("temperature") or {}
+        if temperature.get("available") is not False:
+            sensors = temperature.get("temperatures") or []
+            hottest = max((float(s.get("temperature_celsius", 0))
+                           for s in sensors if isinstance(s, dict)),
+                          default=None)
+            print(f"temp:     {hottest:.0f} C" if hottest is not None
+                  else "temp:     ?")
+        return 0
+
+    if action == "processes":
+        rows = payload.get("processes") or payload.get("data") or []
+        print(f"PROCESSES ({len(rows)} shown)")
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
+            print(f"{str(row.get('pid', '?')):>7}  "
+                  f"{str(row.get('cpu_percent', row.get('cpu', '?'))):>6}%  "
+                  f"{str(row.get('name', row.get('command', '?')))[:60]}")
+        if payload.get("truncated"):
+            print("(list truncated by the bridge)")
+        return 0
+
+    if action == "services":
+        rows = payload.get("services") or payload.get("units") or []
+        print(f"SERVICES ({len(rows)} shown)")
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
+            print(f"{str(row.get('state', row.get('active', '?'))):<12} "
+                  f"{str(row.get('name', row.get('unit', '?')))[:70]}")
+        if payload.get("truncated"):
+            print("(list truncated by the bridge)")
+        return 0
+
+    if action == "logs":
+        rows = payload.get("lines") or payload.get("entries") or []
+        print(f"LOGS ({len(rows)} shown)")
+        for row in rows:
+            if isinstance(row, dict):
+                row = (row.get("MESSAGE") or row.get("message")
+                       or row.get("line") or "")
+            print(str(row)[:300])
+        return 0
+
+    print(_json.dumps(payload, indent=2, sort_keys=True))
+    return 0
+
+
 def _platform_action(args: Any) -> int:
     """The public JARVIS site: accounts, chat, voice.
 
@@ -4786,6 +5033,9 @@ def main(argv: list[str] | None = None) -> int:
         finally:
             jarvis.close()
         return 0
+
+    if args.command == "os":
+        return _os_action(args)
 
     if args.command == "platform":
         return _platform_action(args)

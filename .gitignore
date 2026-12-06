@@ -12,3 +12,6 @@ android/app/build/
 android/local.properties
 *.apk
 *.aab
+
+# Rust (never commit generated build output)
+/jarvis-os/bridge/target/
