@@ -10,6 +10,13 @@ mod service;
 mod hardware;
 mod logs;
 mod policy;
+
+// eBPF needs aya, clang and vmlinux.h. Without the `bpf` feature the
+// module is an honest stub that says so, instead of failing to compile.
+#[cfg(feature = "bpf")]
+mod bpf;
+#[cfg(not(feature = "bpf"))]
+#[path = "bpf_stub.rs"]
 mod bpf;
 
 pub use system::SystemModule;
@@ -24,7 +31,6 @@ pub use logs::LogsModule;
 pub use policy::PolicyModule;
 pub use bpf::BpfModule;
 
-use crate::modules::{ModuleHandler, result_ok, param_optional_string, param_optional_u64, param_optional_bool, param_optional_string_array};
 use async_trait::async_trait;
 use serde_json::Value;
 

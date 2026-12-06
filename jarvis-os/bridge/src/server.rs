@@ -16,10 +16,22 @@ use serde_json::Value;
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
+use tokio::io::AsyncWriteExt;
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::Mutex;
 use tokio_stream::wrappers::UnixListenerStream;
 use tracing::{debug, error, info, warn};
+
+
+/// One framed response: JSON plus the newline the line codec needs.
+///
+/// The client reads with `readline()`, so a response without a
+/// terminator is never delivered — it would look like a hang.
+fn response_line(response: &Value) -> String {
+    let mut line = response.to_string();
+    line.push('\n');
+    line
+}
 
 /// The bridge server.
 pub struct BridgeServer {
@@ -35,40 +47,40 @@ impl BridgeServer {
 
         // Register all available modules
         if config.module_enabled("system") {
-            modules.insert("system".to_string(), Arc::new(crate::modules::system::SystemModule));
+            modules.insert("system".to_string(), Arc::new(crate::modules::SystemModule));
         }
         if config.module_enabled("cpu") {
-            modules.insert("cpu".to_string(), Arc::new(crate::modules::cpu::CpuModule));
+            modules.insert("cpu".to_string(), Arc::new(crate::modules::CpuModule));
         }
         if config.module_enabled("memory") {
-            modules.insert("memory".to_string(), Arc::new(crate::modules::memory::MemoryModule));
+            modules.insert("memory".to_string(), Arc::new(crate::modules::MemoryModule));
         }
         if config.module_enabled("storage") {
-            modules.insert("storage".to_string(), Arc::new(crate::modules::storage::StorageModule));
+            modules.insert("storage".to_string(), Arc::new(crate::modules::StorageModule));
         }
         if config.module_enabled("network") {
-            modules.insert("network".to_string(), Arc::new(crate::modules::network::NetworkModule));
+            modules.insert("network".to_string(), Arc::new(crate::modules::NetworkModule));
         }
         if config.module_enabled("process") {
-            modules.insert("process".to_string(), Arc::new(crate::modules::process::ProcessModule));
+            modules.insert("process".to_string(), Arc::new(crate::modules::ProcessModule));
         }
         if config.module_enabled("service") {
-            modules.insert("service".to_string(), Arc::new(crate::modules::service::ServiceModule));
+            modules.insert("service".to_string(), Arc::new(crate::modules::ServiceModule));
         }
         if config.module_enabled("hardware") {
             modules.insert(
                 "hardware".to_string(),
-                Arc::new(crate::modules::hardware::HardwareModule),
+                Arc::new(crate::modules::HardwareModule),
             );
         }
         if config.module_enabled("logs") {
-            modules.insert("logs".to_string(), Arc::new(crate::modules::logs::LogsModule));
+            modules.insert("logs".to_string(), Arc::new(crate::modules::LogsModule));
         }
         if config.module_enabled("policy") {
-            modules.insert("policy".to_string(), Arc::new(crate::modules::policy::PolicyModule));
+            modules.insert("policy".to_string(), Arc::new(crate::modules::PolicyModule::default()));
         }
         if config.module_enabled("bpf") {
-            modules.insert("bpf".to_string(), Arc::new(crate::modules::bpf::BpfModule::new()));
+            modules.insert("bpf".to_string(), Arc::new(crate::modules::BpfModule::new()));
         }
 
         info!("Loaded {} modules", modules.len());
@@ -109,7 +121,7 @@ impl BridgeServer {
     }
 
     /// Handle a single client connection.
-    async fn handle_connection(&self, stream: UnixStream) -> Result<()> {
+    async fn handle_connection(&self, mut stream: UnixStream) -> Result<()> {
         debug!("New connection from {:?}", stream.peer_addr()?);
 
         let (mut rx, mut tx) = stream.split();
@@ -138,7 +150,8 @@ impl BridgeServer {
                             crate::protocol::ERROR_INVALID_PARAMS,
                             "Request too large".to_string(),
                         );
-                        let _ = tx.send(serialize_response(&response)).await;
+                        let line = response_line(&serialize_response(&response));
+                        let _ = tx.write_all(line.as_bytes()).await;
                         continue;
                     }
 
@@ -146,8 +159,8 @@ impl BridgeServer {
                     match serde_json::from_str::<BridgeRequest>(&line) {
                         Ok(request) => {
                             let response = self.handle_request(request, policy_required).await;
-                            let serialized = serialize_response(&response);
-                            if tx.send(serialized).await.is_err() {
+                            let line = response_line(&serialize_response(&response));
+                            if tx.write_all(line.as_bytes()).await.is_err() {
                                 debug!("Client disconnected");
                                 break;
                             }
@@ -159,8 +172,8 @@ impl BridgeServer {
                                 crate::protocol::ERROR_PARSE,
                                 format!("Parse error: {}", e),
                             );
-                            let serialized = serialize_response(&response);
-                            if tx.send(serialized).await.is_err() {
+                            let line = response_line(&serialize_response(&response));
+                            if tx.write_all(line.as_bytes()).await.is_err() {
                                 break;
                             }
                         }
@@ -329,12 +342,6 @@ fn is_state_changing(method: &str) -> bool {
         "bridge.shutdown",
     ];
     state_changing_prefixes.iter().any(|p| method.starts_with(p))
-}
-
-/// Module handler trait — each module implements this to handle its methods.
-pub trait ModuleHandler: Send + Sync {
-    /// Handle a method call.
-    async fn handle(&self, method: &str, params: &serde_json::Value) -> Result<Value, String>;
 }
 
 #[cfg(test)]

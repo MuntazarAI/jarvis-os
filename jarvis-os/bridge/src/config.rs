@@ -9,7 +9,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 /// Top-level bridge configuration.
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Config {
     pub server: ServerConfig,
     pub modules: ModulesConfig,
@@ -198,8 +198,16 @@ mod tests {
     }
 
     #[test]
-    fn test_save_and_load(tmp_path: std::path::PathBuf) {
-        let path = tmp_path.join("test_config.toml");
+    fn test_save_and_load() {
+        // Rust has no fixture injection: make a private directory and
+        // remove it afterwards, even if an assertion fails.
+        let dir = std::env::temp_dir().join(format!(
+            "jarvis-os-bridge-test-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("test_config.toml");
+
         let config = Config {
             server: ServerConfig {
                 max_connections: Some(50),
@@ -209,6 +217,7 @@ mod tests {
         };
         config.save(&path).unwrap();
         let loaded = Config::load(&path).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(loaded.max_connections(), 50);
     }
 }
