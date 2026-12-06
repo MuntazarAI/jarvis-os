@@ -296,3 +296,79 @@ def test_resolve_socket_honours_explicit_path(monkeypatch):
     monkeypatch.setenv("JARVIS_OS_BRIDGE_SOCKET", "/tmp/env.sock")
     assert actions.resolve_socket("/tmp/explicit.sock") == "/tmp/explicit.sock"
     assert actions.resolve_socket("") == "/tmp/env.sock"
+
+
+def test_the_unit_creates_every_directory_it_writes_to():
+    """A `ReadWritePaths` entry that does not exist aborts the start.
+
+    With `ProtectSystem=strict`, systemd fails to build the mount
+    namespace and exits 226/NAMESPACE before the binary runs — the
+    service never starts, and the only clue is the exit code. Every
+    `%t/<name>` the unit writes to must therefore be created by the
+    unit itself through `RuntimeDirectory=`.
+    """
+    unit = REPO_ROOT / "systemd" / "jarvis-os-bridge.service"
+    lines = [line.strip() for line in unit.read_text(encoding="utf-8").splitlines()]
+
+    runtime_dirs = {
+        value for line in lines
+        if line.startswith("RuntimeDirectory=")
+        for value in line.split("=", 1)[1].split()
+    }
+    writable = [
+        line.split("=", 1)[1].strip() for line in lines
+        if line.startswith("ReadWritePaths=")
+    ]
+    assert writable, "the unit declares no ReadWritePaths"
+
+    for entry in writable:
+        for path in entry.split():
+            if path.startswith("-"):
+                continue  # the "-" prefix means "ignore if missing"
+            if path.startswith("%t/"):
+                assert path[len("%t/"):] in runtime_dirs, (
+                    f"{path} must be created: add RuntimeDirectory= to the unit")
+
+
+
+def test_quiet_install_is_silent_without_a_toolchain(monkeypatch, capsys):
+    """`jarvis install` calls this: it must not print or fail loudly."""
+    import shutil
+
+    from jarvis import cli
+
+    monkeypatch.setattr(shutil, "which", lambda name: None)
+    assert cli._os_install(quiet=True) == 1
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert captured.err == ""
+
+
+def test_install_without_a_toolchain_explains_itself(capsys, monkeypatch):
+    import shutil
+
+    from jarvis import cli
+
+    monkeypatch.setattr(shutil, "which", lambda name: None)
+    assert cli._os_install() == 1
+    assert "cargo is not installed" in capsys.readouterr().err
+
+
+def test_uninstall_stops_the_rust_bridge(monkeypatch, tmp_path):
+    """`jarvis install` starts the bridge, so uninstall must stop it —
+    otherwise it outlives the thing that installed it."""
+    from jarvis import cli
+
+    calls: list[list[str]] = []
+
+    def fake_run(cmd, timeout=300.0):
+        calls.append(list(cmd))
+        return 0, ""
+
+    monkeypatch.setattr(cli, "_install_run", fake_run)
+    monkeypatch.setattr(cli.Path, "home", classmethod(lambda cls: tmp_path))
+
+    ok, _ = cli._install_remove_unit()
+    assert ok
+    assert ["systemctl", "--user", "disable", "--now",
+            cli.BRIDGE_UNIT] in calls

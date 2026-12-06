@@ -7,6 +7,14 @@ use std::fs;
 
 pub struct StorageModule;
 
+/// One real entry from `/proc/mounts`.
+#[derive(Debug)]
+struct MountInfo {
+    device: String,
+    mount_point: String,
+    fstype: String,
+}
+
 #[async_trait]
 impl ModuleHandler for StorageModule {
     async fn handle(&self, method: &str, _params: &Value) -> Result<Value, String> {
@@ -133,13 +141,6 @@ impl StorageModule {
         Ok(result_ok(serde_json::json!({"devices": devices})))
     }
 
-    #[derive(Debug)]
-    struct MountInfo {
-        device: String,
-        mount_point: String,
-        fstype: String,
-    }
-
     fn read_mounts() -> Result<Vec<MountInfo>, String> {
         let content = fs::read_to_string("/proc/mounts").map_err(|e| e.to_string())?;
         let mut mounts = Vec::new();
@@ -181,20 +182,7 @@ impl StorageModule {
         }
         
         // Use statfs via std::fs
-        let mut statfs = libc::statfs {
-            f_type: 0,
-            f_bsize: 0,
-            f_blocks: 0,
-            f_bfree: 0,
-            f_bavail: 0,
-            f_files: 0,
-            f_ffree: 0,
-            f_fsid: libc::fsid_t { __val: [0, 0] },
-            f_namelen: 0,
-            f_frsize: 0,
-            f_flags: 0,
-            f_spare: [0; 4],
-        };
+        let mut statfs: libc::statfs = unsafe { std::mem::zeroed() };
         
         let c_path = std::ffi::CString::new(path).map_err(|e| e.to_string())?;
         let result = unsafe { libc::statfs(c_path.as_ptr(), &mut statfs) };
