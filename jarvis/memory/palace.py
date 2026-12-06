@@ -12,6 +12,7 @@ from typing import Any, Iterable
 
 from ..core.config import JarvisConfig
 from ..core.types import content_hash, new_id, now
+from ..security.guards import redact_secrets
 
 
 SCHEMA = """
@@ -233,6 +234,9 @@ class MemoryPalace:
     ) -> Memory:
         if tier not in TIERS:
             raise ValueError(f"unknown tier: {tier}")
+        # House rule: no secrets in memory. A pasted password or key is
+        # replaced before it is embedded, stored, or later quoted back.
+        content = redact_secrets(content)
         kwargs.setdefault("vector", embed(content, self.dim))
         # `summary` is a stored column, not a Memory field: keep it out of
         # the constructor and hand it to the INSERT.
