@@ -3,6 +3,9 @@ Description=JARVIS-OS public platform (accounts, chat, voice)
 Documentation=https://github.com/MuntazarAI/jarvis-os/blob/main/docs/API.md
 After=network-online.target
 Wants=network-online.target
+# Bounded restarts: 5 tries in 10 minutes, then stay down for humans.
+StartLimitIntervalSec=600
+StartLimitBurst=5
 
 [Service]
 Type=simple
@@ -14,9 +17,6 @@ WorkingDirectory=%h/Projects/jarvis-os
 ExecStart=/usr/bin/python3 -m jarvis.cli platform serve --host 127.0.0.1 --port 8766
 Restart=on-failure
 RestartSec=5
-# Bounded restarts: 5 tries in 10 minutes, then stay down for humans.
-StartLimitIntervalSec=600
-StartLimitBurst=5
 TimeoutStopSec=20
 StandardOutput=journal
 StandardError=journal

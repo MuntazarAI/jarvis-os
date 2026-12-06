@@ -157,3 +157,20 @@ def test_install_includes_the_platform_service():
     text = unit.read_text(encoding="utf-8")
     assert "platform serve" in text
     assert "127.0.0.1" in text
+
+
+def test_restart_limits_are_in_the_unit_section():
+    """`StartLimit*` belongs in [Unit]; systemd silently ignores it in
+    [Service], so the bounded-restart guard never applied."""
+    root = Path(__file__).resolve().parent.parent
+    units = sorted((root / "systemd").glob("*.service"))
+    assert units
+    for unit in units:
+        section = ""
+        for line in unit.read_text(encoding="utf-8").splitlines():
+            line = line.strip()
+            if line.startswith("[") and line.endswith("]"):
+                section = line
+            elif line.startswith("StartLimit"):
+                assert section == "[Unit]", (
+                    f"{unit.name}: {line} is in {section}, not [Unit]")

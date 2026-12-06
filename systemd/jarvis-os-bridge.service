@@ -2,6 +2,9 @@
 Description=JARVIS-OS Rust system bridge (user instance)
 Documentation=https://github.com/MuntazarAI/jarvis-os
 After=network.target
+# Bounded restarts: 5 tries in 10 minutes, then stay down for humans.
+StartLimitIntervalSec=600
+StartLimitBurst=5
 
 [Service]
 Type=simple
@@ -10,9 +13,6 @@ WorkingDirectory=@PROJECT@/jarvis-os/bridge
 ExecStart=@PROJECT@/jarvis-os/bridge/target/release/jarvis-os-bridge --socket %t/jarvis-os/bridge.sock --config %h/.config/jarvis-os/bridge.toml
 Restart=always
 RestartSec=5
-# Bounded restarts: 5 tries in 10 minutes, then stay down for humans.
-StartLimitIntervalSec=600
-StartLimitBurst=5
 TimeoutStopSec=10
 StandardOutput=journal
 StandardError=journal
