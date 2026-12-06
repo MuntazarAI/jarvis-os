@@ -296,3 +296,36 @@ def test_resolve_socket_honours_explicit_path(monkeypatch):
     monkeypatch.setenv("JARVIS_OS_BRIDGE_SOCKET", "/tmp/env.sock")
     assert actions.resolve_socket("/tmp/explicit.sock") == "/tmp/explicit.sock"
     assert actions.resolve_socket("") == "/tmp/env.sock"
+
+
+def test_the_unit_creates_every_directory_it_writes_to():
+    """A `ReadWritePaths` entry that does not exist aborts the start.
+
+    With `ProtectSystem=strict`, systemd fails to build the mount
+    namespace and exits 226/NAMESPACE before the binary runs — the
+    service never starts, and the only clue is the exit code. Every
+    `%t/<name>` the unit writes to must therefore be created by the
+    unit itself through `RuntimeDirectory=`.
+    """
+    unit = REPO_ROOT / "systemd" / "jarvis-os-bridge.service"
+    lines = [line.strip() for line in unit.read_text(encoding="utf-8").splitlines()]
+
+    runtime_dirs = {
+        value for line in lines
+        if line.startswith("RuntimeDirectory=")
+        for value in line.split("=", 1)[1].split()
+    }
+    writable = [
+        line.split("=", 1)[1].strip() for line in lines
+        if line.startswith("ReadWritePaths=")
+    ]
+    assert writable, "the unit declares no ReadWritePaths"
+
+    for entry in writable:
+        for path in entry.split():
+            if path.startswith("-"):
+                continue  # the "-" prefix means "ignore if missing"
+            if path.startswith("%t/"):
+                assert path[len("%t/"):] in runtime_dirs, (
+                    f"{path} must be created: add RuntimeDirectory= to the unit")
+

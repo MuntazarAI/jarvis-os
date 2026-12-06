@@ -4608,9 +4608,16 @@ def _os_install() -> int:
         encoding="utf-8")
 
     for cmd in (["systemctl", "--user", "daemon-reload"],
+                # A previous version may have crash-looped into the start
+                # limit. Reinstalling is meant to heal that, so clear the
+                # counter before starting.
+                ["systemctl", "--user", "reset-failed",
+                 "jarvis-os-bridge.service"],
                 ["systemctl", "--user", "enable", "--now",
                  "jarvis-os-bridge.service"]):
         code, out = _install_run(cmd)
+        if code != 0 and cmd[2] == "reset-failed":
+            continue  # nothing to reset on a clean machine
         if code != 0:
             return _os_fail(f"{' '.join(cmd)}: {out.strip()[-400:]}")
     print(f"installed {binary}")
