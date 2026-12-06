@@ -329,3 +329,46 @@ def test_the_unit_creates_every_directory_it_writes_to():
                 assert path[len("%t/"):] in runtime_dirs, (
                     f"{path} must be created: add RuntimeDirectory= to the unit")
 
+
+
+def test_quiet_install_is_silent_without_a_toolchain(monkeypatch, capsys):
+    """`jarvis install` calls this: it must not print or fail loudly."""
+    import shutil
+
+    from jarvis import cli
+
+    monkeypatch.setattr(shutil, "which", lambda name: None)
+    assert cli._os_install(quiet=True) == 1
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert captured.err == ""
+
+
+def test_install_without_a_toolchain_explains_itself(capsys, monkeypatch):
+    import shutil
+
+    from jarvis import cli
+
+    monkeypatch.setattr(shutil, "which", lambda name: None)
+    assert cli._os_install() == 1
+    assert "cargo is not installed" in capsys.readouterr().err
+
+
+def test_uninstall_stops_the_rust_bridge(monkeypatch, tmp_path):
+    """`jarvis install` starts the bridge, so uninstall must stop it —
+    otherwise it outlives the thing that installed it."""
+    from jarvis import cli
+
+    calls: list[list[str]] = []
+
+    def fake_run(cmd, timeout=300.0):
+        calls.append(list(cmd))
+        return 0, ""
+
+    monkeypatch.setattr(cli, "_install_run", fake_run)
+    monkeypatch.setattr(cli.Path, "home", classmethod(lambda cls: tmp_path))
+
+    ok, _ = cli._install_remove_unit()
+    assert ok
+    assert ["systemctl", "--user", "disable", "--now",
+            cli.BRIDGE_UNIT] in calls

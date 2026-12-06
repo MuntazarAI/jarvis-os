@@ -4264,6 +4264,11 @@ INSTALL_UNITS = (("jarvis.service", "systemd/jarvis.service"),
                   ("jarvis-api.service", "systemd/jarvis-api.service"),
                   ("jarvis-platform.service", "systemd/jarvis-platform.service"))
 
+# The Rust bridge has its own unit because it needs a Rust toolchain.
+# `jarvis install` starts it when cargo is present; uninstall must stop
+# it either way, or it would outlive the thing that installed it.
+BRIDGE_UNIT = "jarvis-os-bridge.service"
+
 
 def _install_project_dir() -> Path:
     """The checkout this code is running from."""
@@ -4351,7 +4356,7 @@ def _install_remove_unit() -> tuple[bool, str]:
         return True, "no systemctl on this host: nothing to remove"
     target_dir = Path.home() / ".config" / "systemd" / "user"
     removed = []
-    for unit_name, _ in INSTALL_UNITS:
+    for unit_name in [name for name, _ in INSTALL_UNITS] + [BRIDGE_UNIT]:
         _install_run(["systemctl", "--user", "disable", "--now", unit_name])
         target = target_dir / unit_name
         try:
@@ -4490,8 +4495,20 @@ def _install_action(args: Any) -> int:
     if not getattr(args, "no_service", False):
         ok, detail = _install_unit(linger=bool(getattr(args, "linger", False)))
         _step("service", ok, detail)
+        # The Rust bridge needs a toolchain, so it is its own unit and
+        # its absence must not fail the install. Without this step a
+        # fresh machine gets a platform and no `jarvis os`.
+        import shutil as _shutil
+        if _shutil.which("cargo") is None:
+            _step("rust bridge", True, "skipped: cargo not installed")
+        else:
+            code = _os_install(quiet=True)
+            _step("rust bridge", code == 0,
+                  "built and started" if code == 0
+                  else "failed: run `jarvis os install` to see why")
     else:
         _step("service", True, "skipped (--no-service)")
+        _step("rust bridge", True, "skipped (--no-service)")
 
     from .core.service import check_dependencies
     checks: list[dict[str, Any]] = []
@@ -4561,27 +4578,30 @@ def _human_uptime(value: Any) -> str:
     return f"{minutes}m"
 
 
-def _os_install() -> int:
+def _os_install(quiet: bool = False) -> int:
     """Build the Rust bridge and install its user service.
 
-    Kept separate from `jarvis install` on purpose: that command must
-    not fail on a machine without a Rust toolchain.
+    `jarvis install` calls this with `quiet=True`: a machine without a
+    Rust toolchain still gets a complete install, it just gets Python
+    only.
     """
     import shutil as _shutil
 
     project = Path(__file__).resolve().parent.parent
     crate = project / "jarvis-os" / "bridge"
     if _shutil.which("cargo") is None:
-        print("cargo is not installed: the Rust bridge cannot be built.",
-              file=sys.stderr)
-        print("install Rust (https://rustup.rs), then run this again.",
-              file=sys.stderr)
+        if not quiet:
+            print("cargo is not installed: the Rust bridge cannot be "
+                  "built.", file=sys.stderr)
+            print("install Rust (https://rustup.rs), then run this "
+                  "again.", file=sys.stderr)
         return 1
     if not (crate / "Cargo.toml").exists():
         print(f"bridge sources not found at {crate}", file=sys.stderr)
         return 1
 
-    print(f"building the bridge in {crate} ...")
+    if not quiet:
+        print(f"building the bridge in {crate} ...")
     import subprocess as _subprocess
     try:
         proc = _subprocess.run(["cargo", "build", "--release"],
@@ -4590,19 +4610,20 @@ def _os_install() -> int:
         code = proc.returncode
         out = (proc.stdout or "") + (proc.stderr or "")
     except Exception as exc:
-        return _os_fail(f"cargo build failed: {exc}")
+        return _os_fail(f"cargo build failed: {exc}", quiet)
     if code != 0:
-        return _os_fail(out.strip()[-600:])
+        return _os_fail(out.strip()[-600:], quiet)
 
     binary = crate / "target" / "release" / "jarvis-os-bridge"
     if not binary.exists():
-        return _os_fail(f"cargo reported success but {binary} is missing")
+        return _os_fail(
+            f"cargo reported success but {binary} is missing", quiet)
 
     unit_dir = Path.home() / ".config" / "systemd" / "user"
     unit_dir.mkdir(parents=True, exist_ok=True)
     template = project / "systemd" / "jarvis-os-bridge.service"
     if not template.exists():
-        return _os_fail(f"unit template missing: {template}")
+        return _os_fail(f"unit template missing: {template}", quiet)
     (unit_dir / "jarvis-os-bridge.service").write_text(
         template.read_text().replace("@PROJECT@", str(project)),
         encoding="utf-8")
@@ -4612,22 +4633,29 @@ def _os_install() -> int:
                 # limit. Reinstalling is meant to heal that, so clear the
                 # counter before starting.
                 ["systemctl", "--user", "reset-failed",
-                 "jarvis-os-bridge.service"],
+                 BRIDGE_UNIT],
                 ["systemctl", "--user", "enable", "--now",
-                 "jarvis-os-bridge.service"]):
+                 BRIDGE_UNIT],
+                # `enable --now` is a no-op on a service that is already
+                # running, so a rebuild would leave the old binary
+                # serving requests. Restart to actually pick it up.
+                ["systemctl", "--user", "try-restart", BRIDGE_UNIT]):
         code, out = _install_run(cmd)
         if code != 0 and cmd[2] == "reset-failed":
             continue  # nothing to reset on a clean machine
         if code != 0:
-            return _os_fail(f"{' '.join(cmd)}: {out.strip()[-400:]}")
-    print(f"installed {binary}")
-    print("service: jarvis-os-bridge.service (user)")
-    print("check it with: jarvis os doctor")
+            return _os_fail(
+                f"{' '.join(cmd)}: {out.strip()[-400:]}", quiet)
+    if not quiet:
+        print(f"installed {binary}")
+        print("service: jarvis-os-bridge.service (user)")
+        print("check it with: jarvis os doctor")
     return 0
 
 
-def _os_fail(message: str) -> int:
-    print(f"jarvis os install: {message}", file=sys.stderr)
+def _os_fail(message: str, quiet: bool = False) -> int:
+    if not quiet:
+        print(f"jarvis os install: {message}", file=sys.stderr)
     return 1
 
 
