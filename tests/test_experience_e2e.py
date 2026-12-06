@@ -31,14 +31,16 @@ class _FakeRouter:
 
     def __init__(self, real: object) -> None:
         self._real = real
+        self.calls: list[dict[str, str]] = []
 
     def complete(self, task: str = "", prompt: str = "",
                  system: str = "", **kw: object) -> dict[str, object]:
-        low = (prompt or task or "").lower()
-        if "capital of france" in low:
+        self.calls.append({"task": task, "prompt": prompt, "system": system})
+        blob = f"{prompt}\n{system}".lower()
+        if "capital of france" in blob:
             return {"ok": True, "text": "Paris."}
-        if "conversationally" in low:
-            return {"ok": True, "text": "Noted, tell me more."}
+        if "favorite color" in blob and "blue" in blob:
+            return {"ok": True, "text": "Your favorite color is blue."}
         return {"ok": True, "text": "A static test answer."}
 
 

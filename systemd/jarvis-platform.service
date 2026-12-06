@@ -1,0 +1,36 @@
+[Unit]
+Description=JARVIS-OS public platform (accounts, chat, voice)
+Documentation=https://github.com/MuntazarAI/jarvis-os/blob/main/docs/API.md
+After=network-online.target
+Wants=network-online.target
+# Bounded restarts: 5 tries in 10 minutes, then stay down for humans.
+StartLimitIntervalSec=600
+StartLimitBurst=5
+
+[Service]
+Type=simple
+# Project checkout; adjust JARVIS_HOME_DIR for your machine.
+Environment=JARVIS_HOME_DIR=%h/Projects/jarvis-os
+WorkingDirectory=%h/Projects/jarvis-os
+# Loopback only by default. Put a TLS proxy in front before opening
+# this to the internet: the platform itself speaks plain HTTP.
+ExecStart=/usr/bin/python3 -m jarvis.cli platform serve --host 127.0.0.1 --port 8766
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=20
+StandardOutput=journal
+StandardError=journal
+
+# --- Hardening (same review as the other units) ---
+NoNewPrivileges=yes
+PrivateTmp=yes
+RestrictSUIDSGID=yes
+RestrictRealtime=yes
+LockPersonality=yes
+MemoryMax=2G
+TasksMax=64
+# ProtectSystem/ProtectHome omitted on purpose: the platform legitimately
+# reads its state dir and the checkout.
+
+[Install]
+WantedBy=default.target

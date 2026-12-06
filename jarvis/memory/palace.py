@@ -12,6 +12,7 @@ from typing import Any, Iterable
 
 from ..core.config import JarvisConfig
 from ..core.types import content_hash, new_id, now
+from ..security.guards import redact_secrets
 
 
 SCHEMA = """
@@ -233,6 +234,9 @@ class MemoryPalace:
     ) -> Memory:
         if tier not in TIERS:
             raise ValueError(f"unknown tier: {tier}")
+        # House rule: no secrets in memory. A pasted password or key is
+        # replaced before it is embedded, stored, or later quoted back.
+        content = redact_secrets(content)
         kwargs.setdefault("vector", embed(content, self.dim))
         # `summary` is a stored column, not a Memory field: keep it out of
         # the constructor and hand it to the INSERT.
@@ -300,6 +304,34 @@ class MemoryPalace:
             metadata={"session_id": session_id, **kw.pop("metadata", {})},
             **kw,
         )
+
+    def recent_conversation(self, session_id: str = "",
+                            limit: int = 20) -> list[Memory]:
+        """The newest conversation turns, oldest first.
+
+        `all()` orders by importance, which is right for recall but
+        wrong for a transcript. This reads by wall-clock order and,
+        when a session is given, keeps only that session's turns.
+        Bounded: a caller cannot ask for an unbounded window.
+        """
+        limit = max(1, min(int(limit), 200))
+        # With a session filter, fetch a wider window first: turns from
+        # other conversations are discarded in Python (portable across
+        # SQLite builds without the JSON1 extension).
+        fetch = limit * 4 if session_id else limit
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM memories WHERE tier = 'conversation'"
+                " AND archived = 0 AND expired = 0"
+                " ORDER BY created_at DESC, rowid DESC LIMIT ?",
+                (fetch,)).fetchall()
+        memories = [self._row_to_memory(row) for row in rows]
+        if session_id:
+            memories = [
+                memory for memory in memories
+                if str((memory.metadata or {}).get("session_id", ""))
+                == session_id]
+        return list(reversed(memories[:limit]))
 
     # -- read ------------------------------------------------------------
     def _row_to_memory(self, row: sqlite3.Row) -> Memory:

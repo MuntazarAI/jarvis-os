@@ -1,0 +1,38 @@
+[Unit]
+Description=JARVIS-OS Rust system bridge (user instance)
+Documentation=https://github.com/MuntazarAI/jarvis-os
+After=network.target
+# Bounded restarts: 5 tries in 10 minutes, then stay down for humans.
+StartLimitIntervalSec=600
+StartLimitBurst=5
+
+[Service]
+Type=simple
+# @PROJECT@ is replaced by `jarvis os install` with the checkout path.
+WorkingDirectory=@PROJECT@/jarvis-os/bridge
+ExecStart=@PROJECT@/jarvis-os/bridge/target/release/jarvis-os-bridge --socket %t/jarvis-os/bridge.sock --config %h/.config/jarvis-os/bridge.toml
+Restart=always
+RestartSec=5
+TimeoutStopSec=10
+StandardOutput=journal
+StandardError=journal
+
+# --- Hardening ---
+# The bridge reads /proc and /sys and nothing else. It must never be
+# able to write outside its own socket directory.
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=read-only
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryMax=512M
+TasksMax=64
+ReadWritePaths=%t/jarvis-os
+
+[Install]
+WantedBy=default.target

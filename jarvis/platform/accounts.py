@@ -41,6 +41,52 @@ EMAIL_PATTERN = re.compile(r"^[^@\s]+@[^@\s.]+\.[^@\s]{2,}$")
 #: A password has to be long enough to matter.
 MIN_PASSWORD_LEN = 10
 
+#: One-time recovery codes handed out at sign-up. There is no email
+#: service in this build, so a code is the whole recovery story.
+RECOVERY_CODE_COUNT = 8
+
+#: 48 bits, written as three groups of four hex digits. High enough
+#: that a salted SHA-256 is fine for a single-use code; a password
+#: still costs scrypt.
+RECOVERY_CODE_BYTES = 6
+
+
+def new_recovery_code() -> str:
+    raw = secrets.token_hex(RECOVERY_CODE_BYTES)
+    return "-".join(raw[i:i + 4] for i in range(0, len(raw), 4))
+
+
+def normalize_recovery_code(code: str) -> str:
+    """Lower-case, hex only: a person may type spaces or capitals."""
+    return re.sub(r"[^0-9a-f]", "", str(code or "").lower())
+
+
+def recovery_digest(code: str, salt: str) -> str:
+    """Keyed digest of a one-time recovery code.
+
+    This is deliberately not a password hash. The code is 48 random
+    bits handed to the person once; a salted HMAC-SHA-256 is the right
+    primitive for comparing such a token, and costs a brute-force far
+    more than the token's entropy allows. Passwords still go through
+    scrypt in `hash_password`.
+    """
+    normalized = normalize_recovery_code(code)
+    return hmac.new(salt.encode("utf-8"), normalized.encode("utf-8"),
+                    hashlib.sha256).hexdigest()
+
+
+def new_recovery_set(count: int = RECOVERY_CODE_COUNT
+                     ) -> tuple[list[str], list[dict[str, str]]]:
+    """(codes to show once, salted hashes to store)."""
+    plain: list[str] = []
+    stored: list[dict[str, str]] = []
+    for _ in range(max(1, int(count))):
+        code = new_recovery_code()
+        salt = secrets.token_hex(8)
+        plain.append(code)
+        stored.append({"salt": salt, "hash": recovery_digest(code, salt)})
+    return plain, stored
+
 
 def normalize_email(email: str) -> str:
     """Lower-cased, trimmed email. The login name."""
@@ -119,17 +165,20 @@ class UserStore:
             if email in users:
                 raise ValueError("there is already an account with that email")
             salt, digest = hash_password(password)
+            codes, recovery = new_recovery_set()
             user = {
                 "id": new_user_id(),
                 "email": email,
                 "salt": salt,
                 "hash": digest,
+                "recovery": recovery,
                 "created_at": time.time(),
                 "last_seen": time.time(),
             }
             users[email] = user
             self._save(users)
-        return {"id": user["id"], "email": user["email"]}
+        return {"id": user["id"], "email": user["email"],
+                "recovery_codes": codes}
 
     def authenticate(self, email: str, password: str) -> dict[str, Any] | None:
         """The account for these credentials, or None."""
@@ -189,6 +238,50 @@ class UserStore:
             users[email] = user
             self._save(users)
             return True
+
+    def recover(self, email: str, code: str,
+                new_password: str) -> bool:
+        """Set a new password with a one-time recovery code.
+
+        The code is consumed on success. Stored codes are salted
+        SHA-256 of the normalized text; comparison is constant-time.
+        """
+        email = normalize_email(email)
+        if len(str(new_password or "")) < MIN_PASSWORD_LEN:
+            raise ValueError(
+                f"the password needs at least {MIN_PASSWORD_LEN} characters")
+        normalized = normalize_recovery_code(code)
+        if not normalized:
+            return False
+        with self._lock:
+            users = self._load()
+            user = users.get(email)
+            if not isinstance(user, dict):
+                # Spend comparable work, then fail the same way.
+                recovery_digest(normalized, "0" * 16)
+                return False
+            entries = user.get("recovery") or []
+            if not isinstance(entries, list):
+                return False
+            for index, entry in enumerate(entries):
+                if not isinstance(entry, dict):
+                    continue
+                salt = str(entry.get("salt") or "")
+                expected = str(entry.get("hash") or "")
+                if not salt or not expected:
+                    continue
+                if hmac.compare_digest(recovery_digest(normalized, salt),
+                                       expected):
+                    salt_hex, digest = hash_password(new_password)
+                    user["salt"] = salt_hex
+                    user["hash"] = digest
+                    remaining = list(entries)
+                    remaining.pop(index)
+                    user["recovery"] = remaining
+                    users[email] = user
+                    self._save(users)
+                    return True
+            return False
 
     def delete(self, user_id: str) -> bool:
         """Remove the account. Returns False when there was none."""
@@ -323,4 +416,6 @@ def sign_token(payload: str, secret: str) -> str:
 
 __all__ = ["UserStore", "SessionStore", "hash_password", "verify_password",
            "normalize_email", "valid_email", "new_user_id", "new_cookie",
-           "parse_cookies", "sign_token", "SESSION_TTL_S", "MIN_PASSWORD_LEN"]
+           "parse_cookies", "sign_token", "SESSION_TTL_S", "MIN_PASSWORD_LEN",
+           "RECOVERY_CODE_COUNT", "new_recovery_code", "new_recovery_set",
+           "normalize_recovery_code", "recovery_digest"]

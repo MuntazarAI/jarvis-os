@@ -1,5 +1,7 @@
 [Unit]
 Description=JARVIS-OS local API + status board (user instance)
+StartLimitIntervalSec=600
+StartLimitBurst=5
 Documentation=https://github.com/MuntazarAI/jarvis-os/blob/main/docs/API.md
 After=network-online.target
 Wants=network-online.target
@@ -16,8 +18,6 @@ ExecStart=/usr/bin/python3 -m jarvis.cli serve --host 127.0.0.1 --port 8765
 Restart=on-failure
 RestartSec=5
 # Bounded restarts: 5 tries in 10 minutes, then stay down for humans.
-StartLimitIntervalSec=600
-StartLimitBurst=5
 TimeoutStopSec=20
 StandardOutput=journal
 StandardError=journal

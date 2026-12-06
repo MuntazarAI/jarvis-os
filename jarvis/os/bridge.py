@@ -16,9 +16,35 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Union
 
-from jarvis.neural.torch_integration import HybridSNNPolicyNetwork, TorchSNNConfig
-
 logger = logging.getLogger(__name__)
+
+#: Hard caps. The bridge is a local daemon, but "local" is not "trusted":
+#: a bug or a hostile peer must not be able to make JARVIS read a
+#: gigabyte of journal or a million processes into memory.
+MAX_PROCESSES = 500
+MAX_LOG_LINES = 2000
+MAX_TEXT_FIELD = 4000
+
+
+def _bounded_int(value: Any, low: int, high: int, default: int) -> int:
+    """Clamp an integer into [low, high], falling back to `default`."""
+    try:
+        number = int(value)
+    except (TypeError, ValueError):
+        return default
+    return max(low, min(high, number))
+
+
+def _bounded_text(value: Any, limit: int = MAX_TEXT_FIELD) -> str:
+    """Trim a request argument and drop control characters.
+
+    The value is forwarded to the Rust daemon verbatim, so it is
+    treated as untrusted input: bounded, and free of NULs/newlines
+    that could confuse a line-oriented log consumer downstream.
+    """
+    text = str(value or "")
+    text = text.replace("\x00", " ").replace("\r", " ").replace("\n", " ")
+    return text[:limit]
 
 
 @dataclass
@@ -80,18 +106,34 @@ class JarvisOSBridgeClient:
         self._pending: Dict[str, asyncio.Future] = {}
         self._read_task: Optional[asyncio.Task] = None
         self._policy_engine = None
+        #: Only one coroutine may open the socket. Without this, two
+        #: concurrent calls each ran connect() and started a second
+        #: read loop on the same reader — "readuntil() called while
+        #: another coroutine is already waiting for incoming data".
+        self._connect_lock: Optional[asyncio.Lock] = None
     
     def set_policy_engine(self, policy_engine) -> None:
         """Set PolicyEngine reference for local gating."""
         self._policy_engine = policy_engine
     
     async def connect(self) -> None:
-        """Connect to the bridge socket."""
+        """Connect to the bridge socket.
+
+        Safe to call from several coroutines at once: the first one
+        connects and the rest wait for it.
+        """
         if self._connected:
             return
-        
+        if self._connect_lock is None:
+            self._connect_lock = asyncio.Lock()
+        async with self._connect_lock:
+            if self._connected:
+                return
+            await self._connect_once()
+
+    async def _connect_once(self) -> None:
         socket_path = self.config.socket_path
-        
+
         # Check if socket exists
         if not Path(socket_path).exists():
             raise BridgeConnectionError(
@@ -182,64 +224,70 @@ class JarvisOSBridgeClient:
             self._connected = False
     
     async def _call(self, method: str, params: Dict = None) -> Dict:
-        """Make a JSON-RPC call to the bridge."""
-        if not self._connected:
-            await self.connect()
-        
+        """Make a JSON-RPC call to the bridge.
+
+        Each attempt gets its own future. `asyncio.wait_for` cancels the
+        future it waits on, so a single shared future made every retry
+        fail instantly with `CancelledError` — the retry loop could
+        never have worked.
+        """
         if params is None:
             params = {}
-        
-        request_id = str(uuid.uuid4())
-        request = {
-            "jsonrpc": "2.0",
-            "method": method,
-            "params": params,
-            "id": request_id,
-        }
-        
-        future = asyncio.get_event_loop().create_future()
-        self._pending[request_id] = future
-        
-        # Send with retries
-        last_error = None
-        for attempt in range(self.config.max_retries):
+        attempts = max(1, _bounded_int(self.config.max_retries, 1, 10, 3))
+        last_error: Optional[Exception] = None
+
+        for attempt in range(attempts):
+            if not self._connected or self._writer is None:
+                try:
+                    await self.connect()
+                except Exception as exc:  # connect() already wraps this
+                    last_error = exc
+                    if attempt + 1 < attempts:
+                        await asyncio.sleep(
+                            self.config.retry_delay * (attempt + 1))
+                    continue
+
+            request_id = str(uuid.uuid4())
+            request = {
+                "jsonrpc": "2.0",
+                "method": method,
+                "params": params,
+                "id": request_id,
+            }
+            future = asyncio.get_running_loop().create_future()
+            self._pending[request_id] = future
             try:
                 self._writer.write((json.dumps(request) + "\n").encode())
                 await self._writer.drain()
-                
-                # Wait for response
-                response = await asyncio.wait_for(future, timeout=self.config.timeout)
-                
-                # Check for JSON-RPC error
-                if "error" in response and response["error"]:
-                    error = response["error"]
+                response = await asyncio.wait_for(
+                    future, timeout=max(0.1, float(self.config.timeout)))
+
+                error = response.get("error")
+                if error:
                     raise BridgeResponseError(
                         error.get("message", "Unknown error"),
-                        error.get("code", -32603)
-                    )
-                
-                return response.get("result", {})
-                
-            except asyncio.TimeoutError:
-                last_error = BridgeConnectionError(f"Request timeout for {method}")
-            except BrokenPipeError:
-                last_error = BridgeConnectionError("Connection lost")
-                self._connected = False
-                break
+                        error.get("code", -32603))
+                result = response.get("result")
+                return result if isinstance(result, dict) else {}
+
             except BridgeResponseError:
                 raise
-            except Exception as e:
-                last_error = e
-            
-            if attempt < self.config.max_retries - 1:
+            except asyncio.TimeoutError:
+                last_error = BridgeConnectionError(
+                    f"Request timeout for {method}")
+            except (BrokenPipeError, ConnectionResetError):
+                last_error = BridgeConnectionError("Connection lost")
+                self._connected = False
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                last_error = exc
+            finally:
+                self._pending.pop(request_id, None)
+
+            if attempt + 1 < attempts:
                 await asyncio.sleep(self.config.retry_delay * (attempt + 1))
-                # Try to reconnect
-                try:
-                    await self.connect()
-                except Exception:
-                    pass
-        
-        self._pending.pop(request_id, None)
+
         raise last_error or BridgeConnectionError("Max retries exceeded")
     
     # =========================================================================
@@ -334,8 +382,12 @@ class JarvisOSBridgeClient:
     # =========================================================================
     
     async def list_processes(self, limit: int = 100, sort_by: str = "cpu") -> Dict:
-        """List processes."""
-        return await self._call("process.list", {"limit": limit, "sort_by": sort_by})
+        """List processes (bounded: at most MAX_PROCESSES rows)."""
+        order = _bounded_text(sort_by, 16) or "cpu"
+        return await self._call("process.list", {
+            "limit": _bounded_int(limit, 1, MAX_PROCESSES, 100),
+            "sort_by": order,
+        })
     
     async def get_process_info(self, pid: int) -> Dict:
         """Get process information."""
@@ -393,25 +445,27 @@ class JarvisOSBridgeClient:
         priority: str = None,
         grep: str = None,
     ) -> Dict:
-        """Get journald logs."""
-        params = {"lines": lines}
+        """Get journald logs (bounded: at most MAX_LOG_LINES rows)."""
+        params = {"lines": _bounded_int(lines, 1, MAX_LOG_LINES, 100)}
         if unit:
-            params["unit"] = unit
+            params["unit"] = _bounded_text(unit, 200)
         if since:
-            params["since"] = since
+            params["since"] = _bounded_text(since, 100)
         if priority:
-            params["priority"] = priority
+            params["priority"] = _bounded_text(priority, 40)
         if grep:
-            params["grep"] = grep
+            params["grep"] = _bounded_text(grep, 200)
         return await self._call("logs.journald", params)
     
     async def get_kernel_logs(self, lines: int = 100) -> Dict:
-        """Get kernel logs."""
-        return await self._call("logs.kernel", {"lines": lines})
+        """Get kernel logs (bounded: at most MAX_LOG_LINES rows)."""
+        return await self._call("logs.kernel", {
+            "lines": _bounded_int(lines, 1, MAX_LOG_LINES, 100)})
     
     async def get_syslog_logs(self, lines: int = 100) -> Dict:
-        """Get syslog logs."""
-        return await self._call("logs.syslog", {"lines": lines})
+        """Get syslog logs (bounded: at most MAX_LOG_LINES rows)."""
+        return await self._call("logs.syslog", {
+            "lines": _bounded_int(lines, 1, MAX_LOG_LINES, 100)})
     
     # =========================================================================
     # Policy Management

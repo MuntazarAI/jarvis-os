@@ -24,8 +24,8 @@ import time
 from pathlib import Path
 from typing import Any
 
-from .accounts import (SessionStore, UserStore, new_cookie, parse_cookies,
-                       valid_email)
+from .accounts import (SessionStore, UserStore, new_cookie, normalize_email,
+                       parse_cookies, valid_email)
 from .users import UserRegistry
 
 #: The cookie that carries the session id.
@@ -33,6 +33,15 @@ SESSION_COOKIE = "jarvis_session"
 
 #: How many messages one person may send per minute.
 MESSAGES_PER_MINUTE = 20
+
+#: How many messages one person may send per day. A minute limit alone
+#: still lets one account spend the whole model budget over a day.
+MESSAGES_PER_DAY = 300
+
+#: A login may fail this many times inside the window before the
+#: address is told to wait. International standard: slow down guessing.
+LOGIN_MAX_FAILURES = 5
+LOGIN_WINDOW_S = 15 * 60
 
 #: How long a message may be.
 MAX_MESSAGE_CHARS = 8000
@@ -53,6 +62,16 @@ class Platform:
         self.spaces = UserRegistry(self.root, template_config)
         self.speak = speak
         self._rate: dict[str, list[float]] = {}
+        # Per-person daily counter: user id -> (utc day, count).
+        self._daily: dict[str, tuple[str, int]] = {}
+        # Failed logins: normalized email -> timestamps inside the window.
+        self._login_failures: dict[str, list[float]] = {}
+        # Tests advance this instead of sleeping.
+        self._clock = time.time
+        # Instance caps so a deployment (or a test) can lower them.
+        self.messages_per_minute = MESSAGES_PER_MINUTE
+        self.messages_per_day = MESSAGES_PER_DAY
+        self.login_max_failures = LOGIN_MAX_FAILURES
 
     # -- helpers ------------------------------------------------------------
     def _session_user(self, headers: dict[str, str]) -> str | None:
@@ -62,14 +81,49 @@ class Platform:
 
     def _rate_ok(self, user_id: str) -> bool:
         """One person, one conversation at a time, within a budget."""
-        now = time.time()
+        now = self._clock()
         recent = [t for t in self._rate.get(user_id, []) if now - t < 60]
-        if len(recent) >= MESSAGES_PER_MINUTE:
+        if len(recent) >= self.messages_per_minute:
             self._rate[user_id] = recent
             return False
         recent.append(now)
         self._rate[user_id] = recent
         return True
+
+    def _daily_ok(self, user_id: str) -> bool:
+        """A bounded daily allowance, so one account cannot spend the
+        whole model budget in an afternoon."""
+        day = time.strftime("%Y-%m-%d", time.gmtime(self._clock()))
+        stored = self._daily.get(user_id)
+        count = stored[1] if stored and stored[0] == day else 0
+        if count >= self.messages_per_day:
+            self._daily[user_id] = (day, count)
+            return False
+        self._daily[user_id] = (day, count + 1)
+        if len(self._daily) > 10000:
+            # Bound memory: everyone from an older day is irrelevant.
+            self._daily = {key: value for key, value in self._daily.items()
+                           if value[0] == day}
+        return True
+
+    def _recent_login_failures(self, email: str) -> list[float]:
+        """Failed attempts still inside the window (prunes as it reads)."""
+        now = self._clock()
+        recent = [t for t in self._login_failures.get(email, [])
+                  if now - t < LOGIN_WINDOW_S]
+        if recent:
+            self._login_failures[email] = recent
+        else:
+            self._login_failures.pop(email, None)
+        return recent
+
+    def _record_login_failure(self, email: str) -> None:
+        self._recent_login_failures(email)
+        self._login_failures.setdefault(email, []).append(self._clock())
+        if len(self._login_failures) > 1000:
+            # Bound memory: drop the oldest entries first.
+            for key in list(self._login_failures)[:100]:
+                self._login_failures.pop(key, None)
 
     @staticmethod
     def _json_body(body: bytes) -> dict[str, Any]:
@@ -130,6 +184,8 @@ class Platform:
             return self._approvals_pending(headers)
         if method == "POST" and route == "/api/account/password":
             return self._change_password(body, headers)
+        if method == "POST" and route == "/api/account/recover":
+            return self._recover(body)
         if method == "POST" and route == "/api/account/delete":
             return self._delete_account(headers)
         return 404, {"error": "not found"}
@@ -137,8 +193,10 @@ class Platform:
     # -- accounts -----------------------------------------------------------
     def _signup(self, body: bytes) -> tuple[int, dict[str, Any]]:
         data = self._json_body(body)
+        # Pop the secret first: it must not linger in a dict that is
+        # passed around, logged, or traced.
+        password = str(data.pop("password", "") or "")
         email = str(data.get("email") or "")
-        password = str(data.get("password") or "")
         if not valid_email(email):
             return 400, {"error": "that does not look like an email address"}
         try:
@@ -150,18 +208,25 @@ class Platform:
         space.new_conversation()
         token, expires = self.sessions.create(user["id"])
         return 200, {"ok": True, "email": user["email"],
+                     "recovery_codes": user.get("recovery_codes", []),
                      "set_cookie": new_cookie(SESSION_COOKIE, token,
                                               max_age=int(expires -
                                                          time.time()))}
 
     def _login(self, body: bytes) -> tuple[int, dict[str, Any]]:
         data = self._json_body(body)
-        user = self.users.authenticate(str(data.get("email") or ""),
-                                       str(data.get("password") or ""))
+        email = normalize_email(str(data.get("email") or ""))
+        password = str(data.pop("password", "") or "")
+        if len(self._recent_login_failures(email)) >= self.login_max_failures:
+            return 429, {"error": "too many tries; wait a few minutes "
+                                  "and try again"}
+        user = self.users.authenticate(email, password)
         if not user:
             # One message for both "no such account" and "wrong
             # password": the caller learns nothing about who exists.
+            self._record_login_failure(email)
             return 401, {"error": "email or password is wrong"}
+        self._login_failures.pop(email, None)
         token, expires = self.sessions.create(user["id"])
         return 200, {"ok": True, "email": user["email"],
                      "set_cookie": new_cookie(SESSION_COOKIE, token,
@@ -193,10 +258,11 @@ class Platform:
         if not user:
             return 401, {"error": "not signed in"}
         data = self._json_body(body)
+        # Secrets are popped, never left in the request dict.
+        current = str(data.pop("current", "") or "")
+        new = str(data.pop("new", "") or "")
         try:
-            changed = self.users.change_password(
-                user["email"], str(data.get("current") or ""),
-                str(data.get("new") or ""))
+            changed = self.users.change_password(user["email"], current, new)
         except ValueError as exc:
             return 400, {"error": str(exc)}
         if not changed:
@@ -208,6 +274,36 @@ class Platform:
                      "set_cookie": new_cookie(SESSION_COOKIE, token,
                                               max_age=int(expires -
                                                          time.time()))}
+
+    def _recover(self, body: bytes) -> tuple[int, dict[str, Any]]:
+        """Use a one-time recovery code to set a new password.
+
+        Sign-up hands out eight codes, shown once. There is no email
+        service here by design: a code is the whole recovery story.
+        """
+        data = self._json_body(body)
+        # The code and the new password leave the dict immediately.
+        code = str(data.pop("code", "") or "")
+        new_password = str(data.pop("new_password", "") or "")
+        email = normalize_email(str(data.get("email") or ""))
+        # A recovery code is 48 random bits, but guessing is free
+        # unless it is slowed down like a login.
+        if len(self._recent_login_failures(email)) >= self.login_max_failures:
+            return 429, {"error": "too many tries; wait a few minutes "
+                                  "and try again"}
+        try:
+            ok = self.users.recover(email, code, new_password)
+        except ValueError as exc:
+            return 400, {"error": str(exc)}
+        user = self.users.get_by_email(email)
+        if not ok or not user:
+            self._record_login_failure(email)
+            # Same answer for an unknown address and a wrong code.
+            return 400, {"error": "that email or recovery code is not valid"}
+        # A recovered account is a fresh start: every old session dies.
+        self._login_failures.pop(email, None)
+        self.sessions.drop_user(user["id"])
+        return 200, {"ok": True}
 
     def _delete_account(self, headers: dict[str, str]) -> tuple[int, dict]:
         user_id = self._session_user(headers)
@@ -282,6 +378,9 @@ class Platform:
             return 400, {"error": "that message is too long"}
         if not self._rate_ok(user_id):
             return 429, {"error": "too many messages, slow down a moment"}
+        if not self._daily_ok(user_id):
+            return 429, {"error": "you have reached today's message limit; "
+                                  "it resets at midnight UTC"}
         space = self._space(user_id)
         conversation = self._current_conversation(space)
         conversation_id = str(conversation.get("id"))
@@ -289,7 +388,10 @@ class Platform:
         title = str(conversation.get("title") or "") or message[:48]
         try:
             jarvis = space.jarvis()
-            result = jarvis.cycle_once(message, source="user")
+            # The session id makes this conversation's turns the history
+            # the model sees. Without it every turn starts from zero.
+            result = jarvis.cycle_once(message, source="user",
+                                       session_id=conversation_id)
             reply = str(result.response or "").strip() or \
                 "I did not have an answer for that."
             tools = [str(t)[:80] for t in (result.tools_used or [])][:5]
@@ -386,4 +488,4 @@ class Platform:
 
 
 __all__ = ["Platform", "SESSION_COOKIE", "MESSAGES_PER_MINUTE",
-           "MAX_MESSAGE_CHARS"]
+           "MESSAGES_PER_DAY", "LOGIN_MAX_FAILURES", "MAX_MESSAGE_CHARS"]

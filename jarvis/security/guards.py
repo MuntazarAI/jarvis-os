@@ -147,5 +147,48 @@ __all__ = [
     "sanitize_for_context",
     "safe_getaddrinfo",
     "verify_tls_hostname",
+    "redact_secrets",
     "INJECTION_PATTERNS",
 ]
+
+
+# -- secret redaction ----------------------------------------------------
+
+#: Credential shapes that must never be written to memory. Each pattern
+#: requires an explicit label or a fixed vendor prefix, so ordinary
+#: prose ("the token expired", "my password manager") never matches.
+_SECRET_PATTERNS = (
+    # password=hunter2, passwd: x, pwd = y
+    (re.compile(r"(?i)\b(password|passwd|pwd|passphrase)\s*[:=]\s*\S+"),
+     r"\1: [redacted]"),
+    # api_key=..., secret: ..., access_token=..., auth_token=...
+    (re.compile(r"(?i)\b(api[_-]?key|secret|access[_-]?token|auth[_-]?token"
+                r"|client[_-]?secret|private[_-]?key)\s*[:=]\s*\S+"),
+     r"\1: [redacted]"),
+    # Bearer <token>
+    (re.compile(r"(?i)\bbearer\s+[A-Za-z0-9._\-]{16,}\b"),
+     "Bearer [redacted]"),
+    # Vendor key prefixes.
+    (re.compile(r"\bsk-[A-Za-z0-9_\-]{16,}\b"), "[redacted]"),
+    (re.compile(r"\bgh[pousr]_[A-Za-z0-9]{20,}\b"), "[redacted]"),
+    (re.compile(r"\bAKIA[0-9A-Z]{16}\b"), "[redacted]"),
+    (re.compile(r"\bnvapi-[A-Za-z0-9_\-]{16,}\b"), "[redacted]"),
+)
+
+
+def redact_secrets(text: str) -> str:
+    """Replace credential values in free text with ``[redacted]``.
+
+    Applied at the memory boundary: a person may paste a key into a
+    chat, and memory is written to disk and later quoted back to a
+    model. The label or vendor prefix is kept so the text still reads
+    naturally; only the secret itself is replaced.
+
+    This is a safety net, not a validator: it cannot catch a bare
+    password with no label. It exists so the obvious cases never land
+    in a file.
+    """
+    cleaned = str(text or "")
+    for pattern, replacement in _SECRET_PATTERNS:
+        cleaned = pattern.sub(replacement, cleaned)
+    return cleaned

@@ -31,6 +31,23 @@ from ..world.state import StateTracker
 
 log = get_module_logger(__name__)
 
+#: Who JARVIS is when it talks to the model. Kept here so every path
+#: (chat, voice, platform) gets the same voice and the same honesty.
+JARVIS_PERSONA = (
+    "You are JARVIS, a personal AI assistant. Be direct, calm and honest. "
+    "Use the conversation so far to understand what the person means. "
+    "Keep answers short unless detail is asked for. If you are unsure, say "
+    "so plainly instead of guessing, and never claim an action you did not "
+    "take. You are speaking to one person, in private."
+)
+
+#: How many prior turns the model sees. Bounded on purpose: a long
+#: conversation must not grow the prompt without limit.
+PROMPT_HISTORY_TURNS = 12
+
+#: Hard cap on the characters of history put in one prompt.
+PROMPT_HISTORY_CHARS = 6000
+
 
 @dataclass
 class CycleResult:
@@ -275,7 +292,8 @@ class Jarvis:
 
     # -- the loop ---------------------------------------------------------------
     def cycle_once(self, text: str, source: str = "user",
-                   session_id: str = "") -> CycleResult:
+                   session_id: str = "",
+                   history: list[dict[str, str]] | None = None) -> CycleResult:
         started = now()
         self.cycle += 1
         corr = f"cycle-{self.cycle}"
@@ -323,6 +341,11 @@ class Jarvis:
         # (e.g. episode echoes) out of knowledge answers entirely.
         recalled = self.palace.search(text, limit=self.config.cognitive.memory_budget)
         mem_context = self._relevant_recall(text, recalled)
+        # The model must see the conversation, not just the last line.
+        # An explicit history (a caller with its own transcript) wins;
+        # otherwise read this conversation from memory.
+        prompt_history = (list(history) if history is not None
+                          else self._prompt_history(session_id))
 
         # 5. reasoning → hypotheses
         self.hypotheses.propose(
@@ -337,7 +360,8 @@ class Jarvis:
         risk_max = 0.0
         blocked = False
         response, actions, tools_used = self._respond(
-            reason_text, understanding.intent, mem_context)
+            reason_text, understanding.intent, mem_context,
+            history=prompt_history)
         if understanding.intent == "command" or understanding.task_hints:
             assessment = self.policy.risk.assess(reason_text)
             risk_max = assessment.risk
@@ -553,7 +577,9 @@ class Jarvis:
                 "need your approval first.")
 
     def _respond(self, text: str, intent: str,
-                 mem_context: list[str]) -> tuple[str, list[str], list[str]]:
+                 mem_context: list[str],
+                 history: list[dict[str, str]] | None = None,
+                 ) -> tuple[str, list[str], list[str]]:
         # Daily-driver requests win over generic answers whatever the intent.
         daily = self._daily(text)
         if daily is not None:
@@ -571,12 +597,15 @@ class Jarvis:
                     "What would you like to do?", ["identified"], [])
         if intent == "question":
             if mem_context:
+                # Deterministic on purpose: a fact already retrieved
+                # from memory does not need a model to restate it, and
+                # tests must never depend on a live model.
                 return (f"Based on what I remember: {mem_context[0][:300]}",
                         ["memory_recall"], [])
             world_answer = self._world_answer(text)
             if world_answer is not None:
                 return world_answer
-            answer = self._ask_model(text)
+            answer = self._ask_model(text, history=history)
             if answer is not None:
                 return (answer, ["llm_answer"], ["llm"])
             return ("I don't have a verified answer yet. "
@@ -587,7 +616,7 @@ class Jarvis:
         # Normal conversation: answer conversationally. Memory is consulted
         # for questions (above), never injected unprompted into chatter, and
         # nothing here writes facts — that needs an explicit remember command.
-        answer = self._ask_model(f"Reply conversationally and briefly: {text}")
+        answer = self._ask_model(text, history=history)
         if answer is not None:
             return (answer, ["conversed"], [])
         return ("Noted.", ["conversed"], [])
@@ -870,13 +899,62 @@ class Jarvis:
         except Exception:
             return None
 
-    def _ask_model(self, text: str) -> str | None:
+    def _prompt_history(self, session_id: str) -> list[dict[str, str]]:
+        """This conversation's recent turns, as {role, content}.
+
+        Only the user and JARVIS rows are history; memory read errors
+        degrade to "no history" rather than breaking the cycle.
+        """
+        try:
+            rows = self.palace.recent_conversation(
+                session_id=session_id, limit=PROMPT_HISTORY_TURNS)
+        except Exception:
+            return []
+        turns: list[dict[str, str]] = []
+        for memory in rows:
+            role, _, content = str(memory.content).partition(": ")
+            content = content.strip()
+            if role in ("user", "jarvis") and content:
+                turns.append({"role": role, "content": content})
+        return turns
+
+    @staticmethod
+    def _prompt_with_history(text: str,
+                             history: list[dict[str, str]] | None) -> str:
+        """The current turn with a bounded transcript in front of it.
+
+        Built newest-first so the budget drops the oldest turns, then
+        reversed back into reading order.
+        """
+        turns = list(history or [])[-PROMPT_HISTORY_TURNS:]
+        if not turns:
+            return text
+        picked: list[str] = []
+        budget = PROMPT_HISTORY_CHARS
+        for turn in reversed(turns):
+            content = str(turn.get("content") or "").strip()
+            if not content:
+                continue
+            role = "JARVIS" if turn.get("role") == "jarvis" else "Person"
+            line = f"{role}: {content}"
+            if len(line) > budget:
+                line = line[:max(0, budget)]
+            picked.append(line)
+            budget -= len(line) + 1
+            if budget <= 0:
+                break
+        picked.reverse()
+        return ("Conversation so far:\n" + "\n".join(picked)
+                + f"\n\nPerson: {text}\nJARVIS:")
+
+    def _ask_model(self, text: str,
+                   history: list[dict[str, str]] | None = None) -> str | None:
         """Ask the routed generative model. Returns None when unavailable."""
         try:
             result = self.router.complete(
-                task=text, prompt=text,
-                system=("You are JARVIS, a concise personal AI. Answer briefly "
-                        "and factually. If unsure, say so."))
+                task=text,
+                prompt=self._prompt_with_history(text, history),
+                system=JARVIS_PERSONA)
         except Exception:
             return None
         if not result.get("ok"):
