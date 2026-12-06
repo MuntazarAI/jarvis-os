@@ -52,7 +52,12 @@ talk to.
 ```bash
 jarvis serve --token <pick-one>   # the API
 jarvis platform serve              # the public site (accounts, chat)
+jarvis os metrics                  # CPU, memory, disk, temperature (via Rust)
 ```
+
+`jarvis os` talks to the Rust system bridge in `jarvis-os/bridge/`, which
+reads `/proc` and `/sys` and answers over a Unix socket. Build and install
+it once with `jarvis os install`, then check it with `jarvis os doctor`.
 
 > **Status:** Active development · public repository · architecture evolving rapidly
 
