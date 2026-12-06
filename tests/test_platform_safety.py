@@ -159,6 +159,27 @@ def test_install_includes_the_platform_service():
     assert "127.0.0.1" in text
 
 
+def test_recovery_guessing_is_slowed_down(tmp_path):
+    platform = Platform(tmp_path / "platform", speak=False)
+    platform.login_max_failures = 3
+    try:
+        payload = _signup(platform)
+        wrong = json.dumps({"email": "muntazar@example.com",
+                            "code": "000000000000",
+                            "new_password": NEW_PASSWORD}).encode()
+        for _ in range(3):
+            assert platform.handle(
+                "POST", "/api/account/recover", wrong, {})[0] == 400
+        # The right code waits too, once the lockout is reached.
+        good = json.dumps({"email": "muntazar@example.com",
+                           "code": payload["recovery_codes"][0],
+                           "new_password": NEW_PASSWORD}).encode()
+        assert platform.handle(
+            "POST", "/api/account/recover", good, {})[0] == 429
+    finally:
+        platform.close()
+
+
 def test_restart_limits_are_in_the_unit_section():
     """`StartLimit*` belongs in [Unit]; systemd silently ignores it in
     [Service], so the bounded-restart guard never applied."""

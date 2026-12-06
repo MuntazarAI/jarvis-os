@@ -286,15 +286,22 @@ class Platform:
         code = str(data.pop("code", "") or "")
         new_password = str(data.pop("new_password", "") or "")
         email = normalize_email(str(data.get("email") or ""))
+        # A recovery code is 48 random bits, but guessing is free
+        # unless it is slowed down like a login.
+        if len(self._recent_login_failures(email)) >= self.login_max_failures:
+            return 429, {"error": "too many tries; wait a few minutes "
+                                  "and try again"}
         try:
             ok = self.users.recover(email, code, new_password)
         except ValueError as exc:
             return 400, {"error": str(exc)}
         user = self.users.get_by_email(email)
         if not ok or not user:
+            self._record_login_failure(email)
             # Same answer for an unknown address and a wrong code.
             return 400, {"error": "that email or recovery code is not valid"}
         # A recovered account is a fresh start: every old session dies.
+        self._login_failures.pop(email, None)
         self.sessions.drop_user(user["id"])
         return 200, {"ok": True}
 
