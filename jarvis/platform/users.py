@@ -28,6 +28,8 @@ import time
 from pathlib import Path
 from typing import Any
 
+from ..security.guards import redact_secrets
+
 #: A conversation turn.
 MAX_MESSAGE_CHARS = 8000
 #: How many turns are kept in one conversation file.
@@ -184,7 +186,8 @@ class UserSpace:
     def record(self, conversation_id: str, role: str, text: str,
                **extra: Any) -> dict[str, Any]:
         """Append one turn to a conversation."""
-        entry = {"role": role, "text": str(text)[:MAX_MESSAGE_CHARS],
+        entry = {"role": role, "text": redact_secrets(
+            str(text)[:MAX_MESSAGE_CHARS]),
                  "at": time.time()}
         entry.update(extra)
         try:

@@ -73,3 +73,21 @@ def test_redaction_covers_facts_and_preferences(tmp_path):
         assert "correcthorsebattery" not in raw
     finally:
         palace.close()
+
+
+def test_the_chat_log_does_not_keep_a_pasted_secret(tmp_path):
+    """Conversation text is written to two places: the memory palace
+    and the per-user chat file. Both must be clean."""
+    from jarvis.platform.users import UserSpace
+
+    root = tmp_path / "users"
+    space = UserSpace("ali", root)
+    space.ensure_home()
+    conversation = space.new_conversation()
+    space.record(conversation["id"], "user",
+                 "my password=hunter2 and key sk-live-abcdefghijklmnopqrst")
+    written = "".join(path.read_text(encoding="utf-8")
+                      for path in root.rglob("*.jsonl"))
+    assert "hunter2" not in written
+    assert "sk-live-abcdefghijklmnopqrst" not in written
+    assert "[redacted]" in written
