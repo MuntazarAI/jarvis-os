@@ -193,8 +193,10 @@ class Platform:
     # -- accounts -----------------------------------------------------------
     def _signup(self, body: bytes) -> tuple[int, dict[str, Any]]:
         data = self._json_body(body)
+        # Pop the secret first: it must not linger in a dict that is
+        # passed around, logged, or traced.
+        password = str(data.pop("password", "") or "")
         email = str(data.get("email") or "")
-        password = str(data.get("password") or "")
         if not valid_email(email):
             return 400, {"error": "that does not look like an email address"}
         try:
@@ -214,7 +216,7 @@ class Platform:
     def _login(self, body: bytes) -> tuple[int, dict[str, Any]]:
         data = self._json_body(body)
         email = normalize_email(str(data.get("email") or ""))
-        password = str(data.get("password") or "")
+        password = str(data.pop("password", "") or "")
         if len(self._recent_login_failures(email)) >= self.login_max_failures:
             return 429, {"error": "too many tries; wait a few minutes "
                                   "and try again"}
@@ -256,10 +258,11 @@ class Platform:
         if not user:
             return 401, {"error": "not signed in"}
         data = self._json_body(body)
+        # Secrets are popped, never left in the request dict.
+        current = str(data.pop("current", "") or "")
+        new = str(data.pop("new", "") or "")
         try:
-            changed = self.users.change_password(
-                user["email"], str(data.get("current") or ""),
-                str(data.get("new") or ""))
+            changed = self.users.change_password(user["email"], current, new)
         except ValueError as exc:
             return 400, {"error": str(exc)}
         if not changed:
@@ -279,10 +282,12 @@ class Platform:
         service here by design: a code is the whole recovery story.
         """
         data = self._json_body(body)
+        # The code and the new password leave the dict immediately.
+        code = str(data.pop("code", "") or "")
+        new_password = str(data.pop("new_password", "") or "")
         email = normalize_email(str(data.get("email") or ""))
         try:
-            ok = self.users.recover(email, str(data.get("code") or ""),
-                                    str(data.get("new_password") or ""))
+            ok = self.users.recover(email, code, new_password)
         except ValueError as exc:
             return 400, {"error": str(exc)}
         user = self.users.get_by_email(email)

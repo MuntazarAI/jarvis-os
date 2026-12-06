@@ -62,8 +62,17 @@ def normalize_recovery_code(code: str) -> str:
 
 
 def recovery_digest(code: str, salt: str) -> str:
+    """Keyed digest of a one-time recovery code.
+
+    This is deliberately not a password hash. The code is 48 random
+    bits handed to the person once; a salted HMAC-SHA-256 is the right
+    primitive for comparing such a token, and costs a brute-force far
+    more than the token's entropy allows. Passwords still go through
+    scrypt in `hash_password`.
+    """
     normalized = normalize_recovery_code(code)
-    return hashlib.sha256(f"{salt}:{normalized}".encode("utf-8")).hexdigest()
+    return hmac.new(salt.encode("utf-8"), normalized.encode("utf-8"),
+                    hashlib.sha256).hexdigest()
 
 
 def new_recovery_set(count: int = RECOVERY_CODE_COUNT

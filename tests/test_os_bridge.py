@@ -132,8 +132,16 @@ class _FakeBridge:
 
 
 def _socket_path(tmp_path: Path) -> str:
-    # AF_UNIX paths are capped near 108 bytes; tmp_path can be long.
-    return tempfile.mktemp(prefix="jb-", suffix=".sock", dir="/tmp")
+    """A short, unique socket path.
+
+    AF_UNIX paths are capped near 108 bytes, and pytest's tmp dirs are
+    long. `tempfile.mktemp` would be racy (the name is chosen, then the
+    socket is created later), so derive a name that cannot collide:
+    process id + a hash of the caller's own tmp dir.
+    """
+    import hashlib
+    digest = hashlib.sha256(str(tmp_path).encode()).hexdigest()[:12]
+    return str(Path(tempfile.gettempdir()) / f"jb-{os.getpid()}-{digest}.sock")
 
 
 # -- the client ----------------------------------------------------------
