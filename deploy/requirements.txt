@@ -24,7 +24,7 @@ prometheus-client>=0.26.0
 httpx>=0.29.0
 
 # Configuration
-pyyaml>=6.0.3
+pyyaml>=6.0.4
 
 # Security
 cryptography>=50.0.2
