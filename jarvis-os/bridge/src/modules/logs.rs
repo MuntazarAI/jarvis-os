@@ -21,54 +21,39 @@ impl ModuleHandler for LogsModule {
 
 impl LogsModule {
     async fn journald_logs(&self, params: &Value) -> Result<Value, String> {
-        let mut args = vec!["-n", &param_optional_u64(params, "lines").unwrap_or(100).to_string(), "--no-pager"];
-        
-        if let Some(unit) = param_optional_string(params, "unit") {
-            args.push("-u");
-            args.push(&unit);
-        }
-        
-        if let Some(since) = param_optional_string(params, "since") {
-            args.push("--since");
-            args.push(&since);
-        }
-        
-        if let Some(until) = param_optional_string(params, "until") {
-            args.push("--until");
-            args.push(&until);
-        }
-        
-        if let Some(priority) = param_optional_string(params, "priority") {
-            args.push("-p");
-            args.push(&priority);
-        }
-        
-        if let Some(grep) = param_optional_string(params, "grep") {
-            args.push("-g");
-            args.push(&grep);
-        }
-        
-        if let Some(output_format) = param_optional_string(params, "output") {
-            args.push("-o");
-            args.push(&output_format);
-        } else {
-            args.push("-o");
-            args.push("json");
-        }
-        
+        // Owned strings: the values come from `params` or are formatted
+        // here, so a `Vec<&str>` would borrow temporaries that die at the
+        // end of each `if let`.
+        let mut args: Vec<String> = vec![
+            "-n".to_string(),
+            param_optional_u64(params, "lines").unwrap_or(100).to_string(),
+            "--no-pager".to_string(),
+        ];
+
+        let mut push = |flag: &str, value: Option<String>| {
+            if let Some(value) = value {
+                args.push(flag.to_string());
+                args.push(value);
+            }
+        };
+
+        push("-u", param_optional_string(params, "unit"));
+        push("--since", param_optional_string(params, "since"));
+        push("--until", param_optional_string(params, "until"));
+        push("-p", param_optional_string(params, "priority"));
+        push("-g", param_optional_string(params, "grep"));
+        push("-t", param_optional_string(params, "identifier"));
+        push("-o", Some(
+            param_optional_string(params, "output").unwrap_or_else(|| "json".to_string())));
+
         if param_optional_string(params, "reverse").map(|s| s == "true").unwrap_or(false) {
-            args.push("-r");
+            args.push("-r".to_string());
         }
-        
+
         if param_optional_string(params, "follow").map(|s| s == "true").unwrap_or(false) {
-            args.push("-f");
+            args.push("-f".to_string());
         }
-        
-        if let Some(identifier) = param_optional_string(params, "identifier") {
-            args.push("-t");
-            args.push(&identifier);
-        }
-        
+
         let output = Command::new("journalctl")
             .args(&args)
             .output()

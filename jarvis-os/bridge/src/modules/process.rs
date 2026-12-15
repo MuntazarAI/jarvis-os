@@ -37,6 +37,46 @@ impl ProcessModule {
             }
         }
         
+        // CPU percentage is a delta between two samples; with one read
+        // every process ties at zero and sorting by CPU means nothing.
+        // Take the samples before sorting.
+        let pids: Vec<u32> = processes
+            .iter()
+            .filter_map(|p| p.get("pid").and_then(|v| v.as_u64()).map(|v| v as u32))
+            .collect();
+
+        let before: std::collections::HashMap<u32, u64> = pids
+            .iter()
+            .filter_map(|pid| Self::read_cpu_ticks(*pid).map(|ticks| (*pid, ticks)))
+            .collect();
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        let after: std::collections::HashMap<u32, u64> = pids
+            .iter()
+            .filter_map(|pid| Self::read_cpu_ticks(*pid).map(|ticks| (*pid, ticks)))
+            .collect();
+
+        let ticks_per_second = unsafe { libc::sysconf(libc::_SC_CLK_TCK) };
+        let ticks_per_second = if ticks_per_second > 0 {
+            ticks_per_second as f64
+        } else {
+            100.0
+        };
+        let elapsed_ticks = (0.2 * ticks_per_second).max(1.0);
+
+        for process in processes.iter_mut() {
+            let pid = match process.get("pid").and_then(|v| v.as_u64()) {
+                Some(pid) => pid as u32,
+                None => continue,
+            };
+            let (start, end) = match (before.get(&pid), after.get(&pid)) {
+                (Some(start), Some(end)) => (*start, *end),
+                _ => continue,
+            };
+            let delta = end.saturating_sub(start) as f64;
+            let percent = (delta / elapsed_ticks * 100.0 * 10.0).round() / 10.0;
+            process["cpu_percent"] = serde_json::json!(percent);
+        }
+
         // Sort
         match sort_by.as_str() {
             "cpu" => processes.sort_by(|a, b| b.get("cpu_percent").and_then(|v| v.as_f64()).unwrap_or(0.0)
@@ -111,6 +151,18 @@ impl ProcessModule {
         Ok(result_ok(serde_json::json!({"tree": tree})))
     }
 
+    /// `utime + stime` for a pid, in clock ticks.
+    fn read_cpu_ticks(pid: u32) -> Option<u64> {
+        let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+        // Parse from after the last ')': `comm` may contain spaces.
+        let rest = stat.rsplit_once(')')?.1;
+        let fields: Vec<&str> = rest.split_whitespace().collect();
+        // `rest` starts at field 3 (state); utime is field 14.
+        let utime = fields.get(11)?.parse::<u64>().ok()?;
+        let stime = fields.get(12)?.parse::<u64>().ok()?;
+        Some(utime + stime)
+    }
+
     fn read_process_info(pid: u32) -> Result<Value, String> {
         let stat_path = format!("/proc/{}/stat", pid);
         let status_path = format!("/proc/{}/status", pid);
@@ -118,19 +170,25 @@ impl ProcessModule {
         let exe_path = format!("/proc/{}/exe", pid);
         let cwd_path = format!("/proc/{}/cwd", pid);
         
-        // Read stat
+        // Read stat. `comm` (field 2) is wrapped in parentheses and may
+        // itself contain spaces and parentheses — "Web Content", for
+        // example. Splitting the whole line on whitespace shifts every
+        // later field, so parse from after the last ')'.
         let stat_content = fs::read_to_string(&stat_path).map_err(|e| e.to_string())?;
-        let stat_parts: Vec<&str> = stat_content.split_whitespace().collect();
-        
-        if stat_parts.len() < 24 {
+        let rest = stat_content
+            .rsplit_once(')')
+            .map(|(_, rest)| rest)
+            .ok_or_else(|| "Invalid stat format".to_string())?;
+        let fields: Vec<&str> = rest.split_whitespace().collect();
+
+        // `rest` starts at field 3 (state); utime is field 14.
+        if fields.len() < 22 {
             return Err("Invalid stat format".to_string());
         }
-        
-        let ppid = stat_parts[3].parse::<u32>().unwrap_or(0);
-        let utime = stat_parts[13].parse::<u64>().unwrap_or(0);
-        let stime = stat_parts[14].parse::<u64>().unwrap_or(0);
-        let vsize = stat_parts[22].parse::<u64>().unwrap_or(0);
-        let rss = stat_parts[23].parse::<u64>().unwrap_or(0);
+
+        let ppid = fields[1].parse::<u32>().unwrap_or(0);
+        let vsize = fields[20].parse::<u64>().unwrap_or(0);
+        let rss = fields[21].parse::<u64>().unwrap_or(0);
         
         // Read cmdline
         let cmdline = fs::read_to_string(&cmdline_path).unwrap_or_default();
@@ -165,17 +223,30 @@ impl ProcessModule {
             }
         }
         
+        // A kernel thread has no cmdline, so fall back to comm — the
+        // name the kernel itself uses. Without this every kthread shows
+        // up nameless.
+        let comm = fs::read_to_string(format!("/proc/{pid}/comm"))
+            .map(|s| s.trim().to_string())
+            .unwrap_or_default();
+        let name = if !comm.is_empty() {
+            comm
+        } else {
+            cmdline.first().cloned().unwrap_or_default()
+        };
+        
         // Read exe link
         let exe = fs::read_link(&exe_path).ok().and_then(|p| p.to_str().map(|s| s.to_string()));
         let cwd = fs::read_link(&cwd_path).ok().and_then(|p| p.to_str().map(|s| s.to_string()));
         
-        // Calculate CPU percentage (simplified)
-        let cpu_percent = 0.0; // Would need two samples
+        // CPU percentage is filled in by `process_list`, which can take
+        // two samples. One read is always zero by definition.
+        let cpu_percent = 0.0;
         
         Ok(serde_json::json!({
             "pid": pid,
             "ppid": ppid,
-            "name": cmdline.first().cloned().unwrap_or_default(),
+            "name": name,
             "cmdline": cmdline,
             "state": state,
             "uid": uid,
