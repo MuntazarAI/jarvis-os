@@ -27,7 +27,7 @@ httpx>=0.29.0
 pyyaml>=6.0.4
 
 # Security
-cryptography>=50.0.2
+cryptography>=51.0.1
 
 # Testing
 pytest>=7.4.0
