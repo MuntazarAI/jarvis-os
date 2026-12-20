@@ -83,7 +83,8 @@ class Jarvis:
     """The assembled system. Owns every subsystem and runs the loop."""
 
     def __init__(self, config: JarvisConfig | None = None,
-                 home: str | None = None) -> None:
+                 home: str | None = None,
+                 quiet: bool = False) -> None:
         self.config = config or JarvisConfig()
         if home:
             from pathlib import Path
@@ -93,11 +94,13 @@ class Jarvis:
         from ..core.logging import configure_logging
         from pathlib import Path
         log_file = Path(self.config.paths.home) / self.config.logging.log_dir / "jarvis.log"
+        # --quiet disables console logging (file logging still works if enabled)
+        console_enabled = self.config.logging.console_enabled and not quiet
         configure_logging(
             level=getattr(logging, self.config.logging.level.upper(), logging.INFO),
             json_format=self.config.logging.json_format,
             log_file=log_file if self.config.logging.file_enabled else None,
-            console=self.config.logging.console_enabled,
+            console=console_enabled,
         )
         log.info("Jarvis initialized", home=str(self.config.paths.home))
         # persistence

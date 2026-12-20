@@ -670,6 +670,7 @@ def _conductor_oneshot(raw: list[str], home: str = "") -> int:
     """
     speak = "--speak" in raw
     as_json = "--json" in raw
+    quiet = "--quiet" in raw
     words: list[str] = []
     skip_next = False
     for token in raw:
@@ -679,15 +680,15 @@ def _conductor_oneshot(raw: list[str], home: str = "") -> int:
         if token == "--home":
             skip_next = True
             continue
-        if token in ("--speak", "--json"):
+        if token in ("--speak", "--json", "--quiet"):
             continue
         words.append(token)
     text = " ".join(words)
     if not text.strip():
-        print('usage: jarvis "natural language request" [--speak] [--json]')
+        print('usage: jarvis "natural language request" [--speak] [--json] [--quiet]')
         return 2
     from .conductor.service import ConductorService
-    jarvis = _make_jarvis(home)
+    jarvis = _make_jarvis(home, quiet=quiet)
     try:
         service = ConductorService(jarvis)
         out = service.handle(text)
@@ -716,8 +717,8 @@ def _load_config(home: str = "") -> JarvisConfig:
     return JarvisConfig.load(home or None)
 
 
-def _make_jarvis(home: str) -> Jarvis:
-    return Jarvis(config=_load_config(home))
+def _make_jarvis(home: str, quiet: bool = False) -> Jarvis:
+    return Jarvis(config=_load_config(home), quiet=quiet)
 
 
 def _models_text(report: dict[str, Any]) -> str:
@@ -4908,6 +4909,7 @@ def _home_flag(raw: list[str]) -> tuple[str, str]:
     ``(home, error)`` — a missing value is an error, never a silent
     fallback to the real home.
     """
+    home = ""
     for index, token in enumerate(raw):
         if token != "--home":
             continue

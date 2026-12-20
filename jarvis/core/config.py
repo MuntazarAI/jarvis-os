@@ -15,7 +15,7 @@ DEFAULT_HOME = Path(os.environ.get("JARVIS_HOME", Path.home() / ".jarvis-os"))
 MODEL_KINDS = ("fast", "reasoning", "coding", "vision", "embedding")
 
 #: Supported model backend protocols.
-MODEL_BACKEND_TYPES = ("ollama", "openai")
+MODEL_BACKEND_TYPES = ("ollama", "openai", "llama2c")
 
 
 @dataclass

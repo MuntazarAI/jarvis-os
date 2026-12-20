@@ -22,6 +22,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from .openai_compat import OpenAICompatClient
+from .llama2c import Llama2CClient
 from ..core.config import MODEL_BACKEND_TYPES as BACKEND_TYPES
 from ..core.config import MODEL_KINDS as KINDS
 
@@ -207,6 +208,8 @@ def build_client(spec: BackendSpec, config: Any = None) -> Any | None:
             default_model=spec.models.get("fast", ""),
             headers=spec.headers,
             key_provider=key_provider(spec, config))
+    if spec.type == "llama2c":
+        return Llama2CClient.from_spec(spec)
     return None
 
 
