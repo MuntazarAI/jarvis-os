@@ -61,6 +61,35 @@ events|failures` CLI).
 - Stage details carry truncated summaries only (no secret values);
   approval-token patterns are redacted from persisted reasons.
 
+## How a question is answered
+
+The model is grounded in what JARVIS remembers:
+
+- **Recall first.** The question is searched against the memory palace.
+  Only facts count (semantic-tier notes the operator gave); conversation
+  turns, episodes and cycle traces are audit records and never answer a
+  question.
+- **Grounded prompt.** The system prompt carries the persona, today's
+  date, and up to five recalled facts, with the instruction to say
+  "not sure" rather than invent. The conversation travels as real chat
+  turns (bounded: 12 turns / 6000 chars).
+- **Model answers.** The model answers from the prompt. With no model
+  available the deterministic path stays: `Based on what I remember: …`
+  for a recalled fact, otherwise an honest gap (`verified answer`).
+- **Honesty guard.** A first-person action claim ("I have created …")
+  with no tool run this cycle gets a truthful note appended. It is a
+  regex check — deterministic, fail-open, never a silent rewrite.
+
+### Semantic memory (optional)
+
+By default recall uses a deterministic hashed bag-of-tokens, so tests
+and offline homes never need a model. Turn on real embeddings with
+`JARVIS_SEMANTIC_MEMORY=1` (or `"models": {"semantic_memory": true}`):
+the palace then embeds with the backend's embedding model
+(e.g. `nomic-embed-text`), tags every vector with its embedder, and
+falls back to the hash on any failure. `MemoryPalace.reindex()` re-embeds
+existing rows in bounded batches.
+
 ## Sensory input
 
 Producers publish `SensoryEvent`s (source, type, timestamp, confidence,

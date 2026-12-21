@@ -60,8 +60,11 @@ SEMANTIC_MATCH_FLOOR = 0.62
 #: no tool ran this cycle, gets an honesty note appended. Deliberately
 #: narrow: false positives only add a truthful note.
 CLAIM_PATTERN = re.compile(
-    r"\bI\s*(?:'ve|'d| have| will|'ll| just| did)?\s*"
-    r"(ran|run|create[ds]?|delet(?:ed|e)|schedul(?:ed|e)|install(?:ed|e)|"
+    # Unambiguous by construction: one optional auxiliary, then exactly
+    # one \s+ (no adjacent \s* around an optional group, so no
+    # polynomial backtracking on long runs of spaces — CodeQL).
+    r"\bI(?:\s+(?:have|will|just|did)|'(?:ve|ll))?\s+"
+    r"(?:ran|run|create[ds]?|delet(?:ed|e)|schedul(?:ed|e)|install(?:ed|e)|"
     r"sen(?:t|d)|wrote|write|commit(?:ted)?|push(?:ed)?|start(?:ed)?|"
     r"stop(?:ped)?|cancel(?:led|ed|l)?|open(?:ed)?|clos(?:ed|e)|fix(?:ed)?|"
     r"deploy(?:ed)?|updat(?:ed|e)|remov(?:ed|e)|renam(?:ed|e)|mov(?:ed|e)|"
