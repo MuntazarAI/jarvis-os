@@ -43,7 +43,8 @@ CREATE TABLE IF NOT EXISTS memories (
     fingerprint TEXT NOT NULL,
     vector TEXT DEFAULT '[]',
     metadata TEXT DEFAULT '{}',
-    origin TEXT DEFAULT ''
+    origin TEXT DEFAULT '',
+    embedder TEXT DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS idx_mem_tier ON memories(tier, archived, expired);
 CREATE INDEX IF NOT EXISTS idx_mem_room ON memories(room);
@@ -162,6 +163,10 @@ class Memory:
     valid_from: float = field(default_factory=now)
     valid_until: float | None = None
     vector: list[float] = field(default_factory=list)
+    #: Which embedder produced `vector` ("hash64" for the deterministic
+    #: fallback, the model name for real embeddings). Vectors are only
+    #: comparable within one embedder; empty means legacy hash rows.
+    embedder: str = ""
     metadata: dict[str, Any] = field(default_factory=dict)
     id: str = field(default_factory=lambda: new_id("mem"))
     created_at: float = field(default_factory=now)
@@ -197,19 +202,24 @@ def embed(text: str, dim: int = 64) -> list[float]:
 
 
 def cosine(a: list[float], b: list[float]) -> float:
-    if not a or not b:
+    # Vectors from different embedders are not comparable: a truncated
+    # dot product would return a plausible-looking number, so a length
+    # mismatch is treated as "no similarity".
+    if not a or not b or len(a) != len(b):
         return 0.0
-    size = min(len(a), len(b))
-    dot = sum(a[i] * b[i] for i in range(size))
-    na = math.sqrt(sum(v * v for v in a[:size]))
-    nb = math.sqrt(sum(v * v for v in b[:size]))
+    dot = sum(x * y for x, y in zip(a, b))
+    na = math.sqrt(sum(v * v for v in a))
+    nb = math.sqrt(sum(v * v for v in b))
     return dot / (na * nb) if na and nb else 0.0
 
 
 class MemoryPalace:
     """Rooms + tiers + metadata + retrieval over SQLite."""
 
-    def __init__(self, path: str = ":memory:", config: JarvisConfig | None = None) -> None:
+    def __init__(self, path: str = ":memory:", config: JarvisConfig | None = None,
+                 embedder: Any = None) -> None:
+        """`embedder` (optional) is a callable text -> (vector, tag) for
+        real embeddings; None keeps the deterministic hash fallback."""
         self.config = config or JarvisConfig()
         self._lock = threading.RLock()
         self._conn = sqlite3.connect(path, check_same_thread=False)
@@ -221,8 +231,40 @@ class MemoryPalace:
                     self._conn.execute("PRAGMA table_info(memories)").fetchall()}
             if "origin" not in cols:
                 self._conn.execute("ALTER TABLE memories ADD COLUMN origin TEXT DEFAULT ''")
+            if "embedder" not in cols:
+                self._conn.execute(
+                    "ALTER TABLE memories ADD COLUMN embedder TEXT DEFAULT ''")
             self._conn.commit()
         self.dim = self.config.models.embedding_dim
+        self._embedder = embedder
+        # One-entry query cache: a cycle embeds the query in search() and
+        # reads it again in the relevance guard; backend calls must not
+        # be paid twice.
+        self._last_query: tuple[str, list[float], str] | None = None
+
+    def _embed(self, text: str) -> tuple[list[float], str]:
+        """Vector for `text` via the injected embedder, or hash fallback.
+
+        Any embedder failure (backend down, empty vector) falls back to
+        the deterministic hash, so storage and search never break; only
+        retrieval quality degrades.
+        """
+        if self._last_query and self._last_query[0] == text:
+            return self._last_query[1], self._last_query[2]
+        if self._embedder is not None:
+            try:
+                vec, tag = self._embedder(text)
+                if vec:
+                    result = ([float(v) for v in vec], str(tag))
+                    self._last_query = (text, result[0], result[1])
+                    return result
+            except Exception:
+                pass
+        return embed(text, self.dim), f"hash{self.dim}"
+
+    def embed_query(self, text: str) -> tuple[list[float], str]:
+        """Embed a query with the same embedder used for storage."""
+        return self._embed(text)
 
     # -- write -----------------------------------------------------------
     def remember(
@@ -237,7 +279,9 @@ class MemoryPalace:
         # House rule: no secrets in memory. A pasted password or key is
         # replaced before it is embedded, stored, or later quoted back.
         content = redact_secrets(content)
-        kwargs.setdefault("vector", embed(content, self.dim))
+        vec, tag = self._embed(content)
+        kwargs.setdefault("vector", vec)
+        kwargs.setdefault("embedder", tag)
         # `summary` is a stored column, not a Memory field: keep it out of
         # the constructor and hand it to the INSERT.
         summary = kwargs.pop("summary", "")
@@ -265,8 +309,8 @@ class MemoryPalace:
                 " confidence, importance, sensitivity, privacy, provenance, related_entities,"
                 " related_memories, related_events, valid_from, valid_until, created_at,"
                 " last_accessed, access_count, archived, expired, fingerprint, vector, metadata,"
-                " origin)"
-                " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                " origin, embedder)"
+                " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (
                     mem.id, mem.tier, mem.room, mem.kind, mem.content,
                     summary, mem.source, mem.modality, mem.confidence,
@@ -276,6 +320,7 @@ class MemoryPalace:
                     mem.created_at, mem.last_accessed, mem.access_count,
                     int(mem.archived), int(mem.expired), fp,
                     json.dumps(mem.vector), json.dumps(mem.metadata), mem.origin,
+                    mem.embedder,
                 ),
             )
             for rid in mem.related_memories:
@@ -364,6 +409,7 @@ class MemoryPalace:
             archived=bool(row["archived"]),
             expired=bool(row["expired"]),
             vector=json.loads(row["vector"]),
+            embedder=row["embedder"],
             metadata=json.loads(row["metadata"]),
         )
 
@@ -435,7 +481,9 @@ class MemoryPalace:
         if "summary_note" in fields:
             fields["summary"] = fields.pop("summary_note")
         if "content" in fields:
-            fields["vector"] = json.dumps(embed(str(fields["content"]), self.dim))
+            vec, tag = self._embed(str(fields["content"]))
+            fields["vector"] = json.dumps(vec)
+            fields["embedder"] = tag
         if not fields:
             return self.get(memory_id)
         assignments = ", ".join(f"{k} = ?" for k in fields)
@@ -603,15 +651,22 @@ class MemoryPalace:
         room: str | None = None,
         semantic: bool = True,
     ) -> list[tuple[Memory, float]]:
-        """Hybrid retrieval: keyword overlap + vector similarity + decay."""
+        """Hybrid retrieval: keyword overlap + vector similarity + decay.
+
+        Vector similarity only counts when a memory was embedded by the
+        same embedder that embeds the query — different embedders are
+        not comparable, and `reindex` migrates rows across embedders.
+        """
         candidates = self.all(tier=tier, room=room, limit=2000)
-        qvec = embed(query, self.dim)
+        qvec, qtag = self._embed(query)
         qtokens = set(tokenize(query))
         scored: list[tuple[Memory, float]] = []
         for mem in candidates:
             mtokens = set(tokenize(mem.content))
             keyword = len(qtokens & mtokens) / len(qtokens) if qtokens else 0.0
-            vector = cosine(qvec, mem.vector) if semantic else 0.0
+            mem_tag = mem.embedder or f"hash{self.dim}"
+            vector = (cosine(qvec, mem.vector)
+                      if semantic and mem_tag == qtag and mem.vector else 0.0)
             score = 0.45 * keyword + 0.35 * max(0.0, vector) + 0.20 * self.decay_score(mem)
             if score > 0.01:
                 scored.append((mem, round(score, 6)))
@@ -619,6 +674,29 @@ class MemoryPalace:
         top = scored[:limit]
         self._touch([m.id for m, _ in top])
         return top
+
+    def reindex(self, limit: int = 500) -> int:
+        """Re-embed stored memories with the current embedder.
+
+        Bounded: at most `limit` live memories per call, so a huge store
+        cannot wedge the caller. Run repeatedly (or raise the limit)
+        until it returns 0. Returns how many rows were rewritten.
+        """
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT id, content FROM memories"
+                " WHERE archived = 0 AND expired = 0 LIMIT ?",
+                (max(1, min(int(limit), 5000)),)).fetchall()
+        done = 0
+        for row in rows:
+            vec, tag = self._embed(row["content"])
+            with self._lock:
+                self._conn.execute(
+                    "UPDATE memories SET vector = ?, embedder = ? WHERE id = ?",
+                    (json.dumps(vec), tag, row["id"]))
+                self._conn.commit()
+            done += 1
+        return done
 
     def temporal_search(self, start: float, end: float, limit: int = 50) -> list[Memory]:
         with self._lock:

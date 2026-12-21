@@ -116,6 +116,13 @@ class ModelConfig:
     embedding_dim: int = 64
     cloud_enabled: bool = False
     fallback_enabled: bool = True
+    #: Ground memory retrieval in a real embedding model (the backend's
+    #: configured embedding model, e.g. nomic-embed-text) instead of the
+    #: hashed bag-of-tokens fallback. Off by default so tests and
+    #: offline homes stay deterministic; whenever the embedding backend
+    #: is unreachable the hash fallback engages automatically, so this
+    #: degrades retrieval quality, never correctness.
+    semantic_memory: bool = False
     ollama_enabled: bool = True
     ollama_host: str = "http://localhost:11434"
     llm_timeout: float = 120.0
@@ -379,6 +386,9 @@ class JarvisConfig:
         ollama_host = os.environ.get("JARVIS_OLLAMA_HOST")
         if ollama_host:
             self.models.ollama_host = ollama_host
+        semantic = os.environ.get("JARVIS_SEMANTIC_MEMORY")
+        if semantic is not None:
+            self.models.semantic_memory = semantic.lower() in ("1", "true", "yes")
         ref = os.environ.get("JARVIS_VOICE_REFERENCE")
         if ref:
             self.voice.reference_audio = ref

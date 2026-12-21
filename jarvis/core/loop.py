@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import logging
+import re
+import time
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -47,6 +49,23 @@ PROMPT_HISTORY_TURNS = 12
 
 #: Hard cap on the characters of history put in one prompt.
 PROMPT_HISTORY_CHARS = 6000
+
+#: Minimum vector similarity for a memory with no shared topic token to
+#: still count as relevant. Real embeddings reach this for paraphrases;
+#: the hash fallback rarely does without literal word overlap, which is
+#: the intended behaviour for offline homes.
+SEMANTIC_MATCH_FLOOR = 0.62
+
+#: A model answer claiming one of these verbs in the first person, when
+#: no tool ran this cycle, gets an honesty note appended. Deliberately
+#: narrow: false positives only add a truthful note.
+CLAIM_PATTERN = re.compile(
+    r"\bI\s*(?:'ve|'d| have| will|'ll| just| did)?\s*"
+    r"(ran|run|created|deleted|scheduled|installed|sent|wrote|committed|pushed|"
+    r"started|stopped|cancelled|canceled|opened|closed|fixed|deployed|"
+    r"updated|removed|renamed|moved|built|compiled|merged|restarted|"
+    r"launched|executed|rebooted|finished|completed|saved|filed|made)\b",
+    re.I)
 
 
 @dataclass
@@ -105,7 +124,8 @@ class Jarvis:
         self.events = EventStore(
             str(self.config.paths.resolve("home") / self.config.paths.events))
         self.bus = EventBus(self.events)
-        self.palace = MemoryPalace(db_path)
+        self.palace = MemoryPalace(db_path, config=self.config,
+                                   embedder=self._memory_embedder())
         self.graph = KnowledgeGraph(db_path)
         # cognition
         self.perception = Perception()
@@ -408,6 +428,16 @@ class Jarvis:
         verification, learned = self._evaluate_cycle(
             corr, actions, tools_used, tool_calls_before)
 
+        # 8c. honesty guard: the model must not claim actions nothing
+        # performed. Deterministic regex, appends a truthful note (never
+        # a silent rewrite), and is fail-open: a guard failure never
+        # breaks the cycle.
+        try:
+            ran_now = len(self.tools.history) - tool_calls_before
+            response = self._honesty_note(response, tools_ran=ran_now > 0)
+        except Exception:
+            pass
+
         # 9. learn: store episode + conversation.
         # Episodes record what HAPPENED (input + outcome), not the full
         # response blob — verbose echoes pollute future recall summaries.
@@ -490,16 +520,20 @@ class Jarvis:
 
     def _relevant_recall(self, text: str,
                          recalled: list[tuple[Any, float]]) -> list[str]:
-        """Return memory text only when the query genuinely shares a topic.
+        """Return memory text only when the query genuinely matches.
 
-        Two guards: a score floor, and a required overlap of at least one
-        non-stopword topic token. Stopwords are stripped from both sides so
-        grammatical filler cannot create a false match.
+        Three guards: a score floor, a shared non-stopword topic token,
+        and — for real embeddings — a high vector similarity, so a match
+        phrased in different words still gets through. Stopwords are
+        stripped from both sides so grammatical filler cannot create a
+        false match.
         """
-        from ..memory.palace import tokenize
+        from ..memory.palace import cosine, tokenize
         query_words = {t for t in tokenize(text) if t not in self.STOPWORDS}
         if not query_words:
             return []
+        qvec: list[float] | None = None
+        qtag = ""
         scored: list[tuple[float, str]] = []
         for memory, score in recalled:
             if memory.tier == "conversation":
@@ -513,7 +547,16 @@ class Jarvis:
                 continue
             overlap = query_words & {t for t in tokenize(memory.content)
                                      if t not in self.STOPWORDS}
-            if not overlap or score < 0.25:
+            semantic_ok = False
+            if not overlap and memory.vector:
+                # Same-embedder vectors only; the query embedding is
+                # cached by the palace (search already computed it).
+                mem_tag = memory.embedder or f"hash{self.palace.dim}"
+                if qvec is None:
+                    qvec, qtag = self.palace.embed_query(text)
+                if qtag and mem_tag == qtag:
+                    semantic_ok = cosine(qvec, memory.vector) >= SEMANTIC_MATCH_FLOOR
+            if (not overlap and not semantic_ok) or score < 0.25:
                 continue
             scored.append((score, memory.content))
         if not scored:
@@ -596,18 +639,23 @@ class Jarvis:
                     "with your approval, and help with research, code and daily work. "
                     "What would you like to do?", ["identified"], [])
         if intent == "question":
+            if not mem_context:
+                world_answer = self._world_answer(text)
+                if world_answer is not None:
+                    return world_answer
+            answer = self._ask_model(text, history=history,
+                                     mem_context=mem_context)
+            if answer is not None:
+                # Grounded: the model saw the recalled facts and the
+                # conversation; it answers from them or says it is unsure.
+                actions = ["llm_answer"] + (["memory_used"]
+                                            if mem_context else [])
+                return (answer, actions, ["llm"])
             if mem_context:
-                # Deterministic on purpose: a fact already retrieved
-                # from memory does not need a model to restate it, and
-                # tests must never depend on a live model.
+                # Deterministic on purpose: with no model available the
+                # answer still comes from recall, never from a live call.
                 return (f"Based on what I remember: {mem_context[0][:300]}",
                         ["memory_recall"], [])
-            world_answer = self._world_answer(text)
-            if world_answer is not None:
-                return world_answer
-            answer = self._ask_model(text, history=history)
-            if answer is not None:
-                return (answer, ["llm_answer"], ["llm"])
             return ("I don't have a verified answer yet. "
                     "Could you tell me more so I can look into it?",
                     ["gap_identified"], [])
@@ -947,14 +995,102 @@ class Jarvis:
         return ("Conversation so far:\n" + "\n".join(picked)
                 + f"\n\nPerson: {text}\nJARVIS:")
 
+    def _system_prompt(self, mem_context: list[str] | None = None) -> str:
+        """Persona + today's date + grounded recall, bounded.
+
+        Small local models do not know today's date and will otherwise
+        guess it. The recall block hands the model the operator's own
+        facts and tells it to admit uncertainty rather than invent.
+        """
+        parts = [JARVIS_PERSONA,
+                 "Today is " + time.strftime("%Y-%m-%d (%A)") + "."]
+        facts = [line.strip()[:200] for line in (mem_context or [])
+                 if line.strip()][:5]
+        if facts:
+            parts.append(
+                "What you remember about this person (use it when it "
+                "answers the question; if it does not cover the question, "
+                "say you are not sure instead of inventing):\n- "
+                + "\n- ".join(facts))
+        return "\n\n".join(parts)
+
+    @staticmethod
+    def _chat_messages(text: str,
+                       history: list[dict[str, str]] | None,
+                       system: str) -> list[dict[str, str]]:
+        """The prompt as chat turns: system, bounded transcript, user."""
+        messages = [{"role": "system", "content": system}]
+        for turn in (history or [])[-PROMPT_HISTORY_TURNS:]:
+            content = str(turn.get("content") or "").strip()
+            if not content:
+                continue
+            role = "assistant" if turn.get("role") == "jarvis" else "user"
+            messages.append({"role": role, "content": content})
+        messages.append({"role": "user", "content": text})
+        return messages
+
+    def _memory_embedder(self) -> Any:
+        """Embedder for the memory palace, or None for the hash fallback.
+
+        Used only when models.semantic_memory is on: picks the first
+        enabled backend that declares an embedding model. Every failed
+        call falls back to the hash inside the palace, so an unreachable
+        backend degrades retrieval quality, never correctness.
+        """
+        if not self.config.models.semantic_memory:
+            return None
+        from ..models.backends import build_client, configured_backends
+        for spec in configured_backends(self.config):
+            if not spec.enabled:
+                continue
+            model = (getattr(spec, "models", {}) or {}).get("embedding")
+            if not model:
+                continue
+            client = build_client(spec, self.config)
+            if client is None:
+                continue
+
+            def _embed(text: str, _client: Any = client,
+                       _model: str = model) -> tuple[list[float], str]:
+                result = _client.embed(text, model=_model)
+                vec = result.get("vector") or []
+                if not result.get("ok") or not vec:
+                    raise RuntimeError(
+                        str(result.get("error") or "empty embedding"))
+                return [float(v) for v in vec], _model
+
+            return _embed
+        return None
+
+    @staticmethod
+    def _honesty_note(response: str, tools_ran: bool) -> str:
+        """Append the honesty note when text claims unperformed actions."""
+        if tools_ran or not response \
+                or "no tools actually ran" in response:
+            return response
+        if not CLAIM_PATTERN.search(response):
+            return response
+        return (response.rstrip()
+                + "\n\nNote: no tools actually ran this turn — treat the "
+                  "above as a plan, not a completed action.")
+
     def _ask_model(self, text: str,
-                   history: list[dict[str, str]] | None = None) -> str | None:
-        """Ask the routed generative model. Returns None when unavailable."""
+                   history: list[dict[str, str]] | None = None,
+                   mem_context: list[str] | None = None) -> str | None:
+        """Ask the routed generative model, grounded in recall + history.
+
+        The same request carries the flat prompt (for backends without a
+        chat call) and proper chat messages (preferred where supported).
+        Returns None when no model answers — callers fall back to the
+        deterministic paths, so tests never depend on a live model.
+        """
+        system = self._system_prompt(mem_context)
         try:
             result = self.router.complete(
                 task=text,
                 prompt=self._prompt_with_history(text, history),
-                system=JARVIS_PERSONA)
+                system=system,
+                messages=self._chat_messages(text, history, system))
         except Exception:
             return None
         if not result.get("ok"):
