@@ -61,10 +61,13 @@ SEMANTIC_MATCH_FLOOR = 0.62
 #: narrow: false positives only add a truthful note.
 CLAIM_PATTERN = re.compile(
     r"\bI\s*(?:'ve|'d| have| will|'ll| just| did)?\s*"
-    r"(ran|run|created|deleted|scheduled|installed|sent|wrote|committed|pushed|"
-    r"started|stopped|cancelled|canceled|opened|closed|fixed|deployed|"
-    r"updated|removed|renamed|moved|built|compiled|merged|restarted|"
-    r"launched|executed|rebooted|finished|completed|saved|filed|made)\b",
+    r"(ran|run|create[ds]?|delet(?:ed|e)|schedul(?:ed|e)|install(?:ed|e)|"
+    r"sen(?:t|d)|wrote|write|commit(?:ted)?|push(?:ed)?|start(?:ed)?|"
+    r"stop(?:ped)?|cancel(?:led|ed|l)?|open(?:ed)?|clos(?:ed|e)|fix(?:ed)?|"
+    r"deploy(?:ed)?|updat(?:ed|e)|remov(?:ed|e)|renam(?:ed|e)|mov(?:ed|e)|"
+    r"buil(?:t|d)|compil(?:ed|e)|merg(?:ed|e)|restart(?:ed)?|launch(?:ed)?|"
+    r"execut(?:ed|e)|reboot(?:ed)?|finish(?:ed)?|complet(?:ed|e)|"
+    r"saved|save|fil(?:ed|e)|made|make)\b",
     re.I)
 
 
