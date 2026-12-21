@@ -107,6 +107,19 @@ def build_parser() -> argparse.ArgumentParser:
 
     sub.add_parser("consolidate", help="run memory consolidation now")
 
+    reidx = sub.add_parser("reindex", help="re-embed stored memories with "
+                           "the active embedder (semantic memory)")
+    reidx.add_argument("--limit", type=int, default=500,
+                       help="max memories per run (default 500; repeatable)")
+
+    ev = sub.add_parser("eval", help="run the local accuracy eval set "
+                        "against this JARVIS")
+    ev.add_argument("--category", default="",
+                    help="only run this category (e.g. memory_recall)")
+    ev.add_argument("--strict", action="store_true",
+                    help="exit non-zero when any case fails")
+    ev.add_argument("--json", action="store_true", help="full JSON report")
+
     see = sub.add_parser("see", help="camera/screen/file observation into memory")
     see.add_argument("source", nargs="?", default="screen",
                      choices=["screen", "camera", "file"])
@@ -6093,6 +6106,40 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(report.to_dict(), indent=2, default=str))
         jarvis.close()
         return 0
+
+    if args.command == "reindex":
+        # Report which embedder actually answered, not which was
+        # configured: a down backend silently means the hash fallback.
+        tag = jarvis.palace.embed_query("reindex probe")[1]
+        done = jarvis.palace.reindex(limit=args.limit)
+        print(json.dumps({"reindexed": done, "embedder": tag}, indent=2))
+        jarvis.close()
+        return 0
+
+    if args.command == "eval":
+        from .eval_cases import CASES, run_case, summarize
+        cases = [c for c in CASES
+                 if not args.category or c["category"] == args.category]
+        if not cases:
+            print(f"no eval cases in category: {args.category}")
+            jarvis.close()
+            return 2
+        results = [run_case(jarvis, case) for case in cases]
+        summary = summarize(results)
+        if args.json:
+            print(json.dumps({"summary": summary, "results": results},
+                             indent=2, default=str))
+        else:
+            print(f"eval: {summary['passed']}/{summary['total']} passed"
+                  f"  ({summary['failed']} failed)")
+            for cat, stat in summary["by_category"].items():
+                print(f"  {cat:22s} {stat['passed']}/{stat['total']}")
+            for result in results:
+                if not result["pass"]:
+                    print(f"  FAIL {result['id']}: "
+                          f"{'; '.join(result['failures'])}")
+        jarvis.close()
+        return 1 if (args.strict and summary["failed"]) else 0
 
     if args.command == "screen":
         from .computer.screen_reader import ScreenReader
