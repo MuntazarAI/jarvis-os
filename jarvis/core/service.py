@@ -125,6 +125,48 @@ def check_dependencies(config: JarvisConfig | None = None) -> list[HealthCheck]:
         "models:local-only", not cfg.policy.local_only,
         "remote backends blocked" if cfg.policy.local_only
         else "remote backends allowed"))
+    # Vault format: legacy XOR+HMAC blobs mean secrets were sealed before
+    # `cryptography` was installed. A warning, not a failure — doctor
+    # exit codes are API and CI depends on them. Re-sealing: with
+    # `cryptography` installed, `vault.put(name, vault.get(name))` per
+    # secret writes it back in AES-GCM (rotate_key preserves the legacy
+    # format on purpose).
+    try:
+        vault_file = Path(str(cfg.paths.home)) / "secrets.json"
+        legacy = 0
+        if vault_file.exists():
+            entries = json.loads(vault_file.read_text())
+            legacy = sum(1 for entry in (entries or {}).values()
+                         if isinstance(entry, dict)
+                         and "." in str(entry.get("blob", "")))
+        checks.append(HealthCheck(
+            "vault:legacy-blobs", legacy == 0,
+            "all blobs AES-GCM" if legacy == 0
+            else f"{legacy} legacy XOR blob(s) — install cryptography, "
+                 "then vault.put(name, vault.get(name)) per secret",
+            required=False))
+    except Exception as exc:
+        checks.append(HealthCheck(
+            "vault:legacy-blobs", True,
+            f"not inspected: {type(exc).__name__}", required=False))
+    # Local-model headroom: the configured 3B local model cannot load
+    # without available memory. A warning, never a failure.
+    try:
+        import psutil
+        available_mb = psutil.virtual_memory().available // (1024 * 1024)
+        need_mb = 3500  # qwen2.5:3b Q4 ballpark incl. context
+        short = available_mb < need_mb
+        checks.append(HealthCheck(
+            "memory:local-model-headroom", not short,
+            f"{available_mb} MiB available" if not short else
+            f"{available_mb} MiB available, below the ~{need_mb} MiB the "
+            "local 3B model wants — expect slow answers; add swap or stop "
+            "idle services",
+            required=False))
+    except Exception as exc:
+        checks.append(HealthCheck(
+            "memory:local-model-headroom", True,
+            f"not measured: {type(exc).__name__}", required=False))
     checks.append(HealthCheck("camera", bool(list(Path("/dev").glob("video*"))),
                               "video device present"
                               if list(Path("/dev").glob("video*"))
