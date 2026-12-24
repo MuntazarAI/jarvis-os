@@ -15,7 +15,7 @@ from __future__ import annotations
 
 import os
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, cast
 
 from ..core.types import TaskState, now
 from .manager import DotManager
@@ -45,6 +45,10 @@ class RuntimeContext:
     policy: Any = None
 
 
+def _empty_str_list() -> list[str]:
+    return []
+
+
 @dataclass
 class ActivationResult:
     dot_id: str
@@ -52,8 +56,8 @@ class ActivationResult:
     reason: str = ""
     task_id: str = ""
     task_state: str = ""
-    evidence_refs: list[str] = field(default_factory=list)
-    trace_refs: list[str] = field(default_factory=list)
+    evidence_refs: list[str] = field(default_factory=_empty_str_list)
+    trace_refs: list[str] = field(default_factory=_empty_str_list)
     uncertain: bool = False
     at: float = field(default_factory=now)
 
@@ -142,7 +146,8 @@ class DotRuntime:
         return self._settle(dot, task.task_id, out, ctx)
 
     # -- internals ---------------------------------------------------
-    def _active_task(self, dot: Dot, ctx: RuntimeContext, reason: str):
+    def _active_task(self, dot: Dot, ctx: RuntimeContext,
+                     reason: str) -> Any | None:
         tasks = ctx.tasks or getattr(self.manager.deps, "tasks", None)
         if tasks is None:
             return None
@@ -153,7 +158,8 @@ class DotRuntime:
                     TaskState.CANCELLED):
                 return task
         task = tasks.register(dot.goal or dot.name, priority=dot.priority)
-        dot.task_ids.append(task.task_id)
+        registered_task_id = str(task.task_id)
+        dot.task_ids.append(registered_task_id)
         if reason:
             task.history.append(
                 {"event": f"dot-owned: {reason}", "at": now()})
@@ -162,9 +168,10 @@ class DotRuntime:
     def _settle(self, dot: Dot, task_id: str, out: dict[str, Any],
                 ctx: RuntimeContext) -> ActivationResult:
         evidence = self._collect_evidence(out)
-        trace_refs = []
-        if out.get("run_id"):
-            trace_refs.append(str(out["run_id"]))
+        trace_refs: list[str] = []
+        run_id = out.get("run_id")
+        if run_id:
+            trace_refs.append(str(run_id))
         if task_id:
             trace_refs.append(task_id)
         dot.evidence_refs.extend(

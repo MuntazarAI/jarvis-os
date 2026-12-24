@@ -29,10 +29,10 @@ class DotTemplate:
     dispatchable: bool
     team: str = "general"
     risk_tier: str = "medium"
-    computer_config: dict[str, Any] = field(default_factory=dict)
-    internet_domains: list[str] = field(default_factory=list)
-    tags: list[str] = field(default_factory=list)
-    jobs: list[str] = field(default_factory=list)
+    computer_config: dict[str, Any] = field(default_factory=lambda: {})
+    internet_domains: list[str] = field(default_factory=lambda: [])
+    tags: list[str] = field(default_factory=lambda: [])
+    jobs: list[str] = field(default_factory=lambda: [])
     created_at: float = field(default_factory=time.time)
 
 
@@ -64,7 +64,7 @@ def find_templates_by_tag(tag: str) -> list[DotTemplate]:
 # -- Built-in Templates --
 
 
-def _researcher_template() -> DotTemplate:
+def researcher_template() -> DotTemplate:
     return DotTemplate(
         template_id="researcher",
         name="Researcher Dot",
@@ -87,7 +87,7 @@ def _researcher_template() -> DotTemplate:
     )
 
 
-def _coder_template() -> DotTemplate:
+def coder_template() -> DotTemplate:
     return DotTemplate(
         template_id="coder",
         name="Coder Dot",
@@ -108,12 +108,12 @@ def _coder_template() -> DotTemplate:
             "max_cpu_cores": 4.0,
             "network_enabled": False,
         },
-        internet_domains=("github.com", "pypi.org", "docker.io"),
+        internet_domains=["github.com", "pypi.org", "docker.io"],
         tags=["coding", "development", "engineering"],
     )
 
 
-def _writer_template() -> DotTemplate:
+def writer_template() -> DotTemplate:
     return DotTemplate(
         template_id="writer",
         name="Writer Dot",
@@ -134,12 +134,12 @@ def _writer_template() -> DotTemplate:
             "max_cpu_cores": 2.0,
             "network_enabled": False,
         },
-        internet_domains=(),
+        internet_domains=[],
         tags=["writing", "documentation", "content"],
     )
 
 
-def _analyst_template() -> DotTemplate:
+def analyst_template() -> DotTemplate:
     return DotTemplate(
         template_id="analyst",
         name="Analyst Dot",
@@ -160,12 +160,12 @@ def _analyst_template() -> DotTemplate:
             "max_cpu_cores": 2.0,
             "network_enabled": False,
         },
-        internet_domains=(),
+        internet_domains=[],
         tags=["analysis", "data", "statistics"],
     )
 
 
-def _critic_template() -> DotTemplate:
+def critic_template() -> DotTemplate:
     return DotTemplate(
         template_id="critic",
         name="Critic Dot",
@@ -186,12 +186,12 @@ def _critic_template() -> DotTemplate:
             "max_cpu_cores": 1.0,
             "network_enabled": False,
         },
-        internet_domains=(),
+        internet_domains=[],
         tags=["criticism", "review", "quality"],
     )
 
 
-def _coordinator_template() -> DotTemplate:
+def coordinator_template() -> DotTemplate:
     return DotTemplate(
         template_id="coordinator",
         name="Coordinator Dot",
@@ -207,7 +207,7 @@ def _coordinator_template() -> DotTemplate:
         max_seconds=30.0,
         dispatchable=True,
         computer_config={},
-        internet_domains=(),
+        internet_domains=[],
         tags=["coordination", "management", "planning"],
     )
 
@@ -215,12 +215,12 @@ def _coordinator_template() -> DotTemplate:
 # -- Register built-in templates --
 
 for _tmpl in [
-    _researcher_template(),
-    _coder_template(),
-    _writer_template(),
-    _analyst_template(),
-    _critic_template(),
-    _coordinator_template(),
+    researcher_template(),
+    coder_template(),
+    writer_template(),
+    analyst_template(),
+    critic_template(),
+    coordinator_template(),
 ]:
     register_template(_tmpl)
 
