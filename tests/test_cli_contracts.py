@@ -428,10 +428,10 @@ def test_oneshot_honours_home_after_the_text(tmp_path, monkeypatch):
     seen: dict[str, str] = {}
     real = cli._make_jarvis
 
-    def _spy(home: str):
+    def _spy(home: str, quiet: bool = False):
         seen["home"] = home
         assert home, "--home was dropped: the front door would use the real home"
-        return real(home)
+        return real(home, quiet=quiet)
 
     monkeypatch.setattr(cli, "_make_jarvis", _spy)
     assert main(["hello there", "--home", str(tmp_path)]) == 0
@@ -444,9 +444,9 @@ def test_oneshot_honours_home_before_the_text(tmp_path, monkeypatch):
     seen: dict[str, str] = {}
     real = cli._make_jarvis
 
-    def _spy(home: str):
+    def _spy(home: str, quiet: bool = False):
         seen["home"] = home
-        return real(home)
+        return real(home, quiet=quiet)
 
     monkeypatch.setattr(cli, "_make_jarvis", _spy)
     assert main(["--home", str(tmp_path), "hello there"]) == 0

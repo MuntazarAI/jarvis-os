@@ -13,7 +13,7 @@ and secret-scrubbed (tokens/keys never enter the payload).
 from __future__ import annotations
 
 import time
-from typing import Any
+from typing import Any, cast
 
 BOARD_VERSION = 1
 
@@ -32,8 +32,9 @@ def _scrub(value: Any, depth: int = 0) -> Any:
     if depth > 6:
         return "…"
     if isinstance(value, dict):
-        out = {}
-        for key, item in value.items():
+        data = cast(dict[Any, Any], value)
+        out: dict[Any, Any] = {}
+        for key, item in data.items():
             name = str(key).lower()
             if name == "token_hint":
                 # Designed for display (truncated at the source).
@@ -44,7 +45,8 @@ def _scrub(value: Any, depth: int = 0) -> Any:
                 out[key] = _scrub(item, depth + 1)
         return out
     if isinstance(value, (list, tuple)):
-        return [_scrub(item, depth + 1) for item in value[:50]]
+        items = cast(list[Any] | tuple[Any, ...], value)
+        return [_scrub(item, depth + 1) for item in items[:50]]
     if isinstance(value, str) and len(value) > 500:
         return value[:500] + "…"
     return value
@@ -75,7 +77,7 @@ def _presence_info(home: str) -> dict[str, Any]:
 
 
 def _durable_info(home: str) -> Any:
-    def _read() -> list[dict[str, Any]]:
+    def _read() -> Any:
         from ..durable import TaskStore
         store = TaskStore(home) if home else None
         if store is None:
@@ -83,7 +85,7 @@ def _durable_info(home: str) -> Any:
         if store.corrupt:
             return [{"status": "unknown",
                      "detail": f"store fail-closed: {store.corrupt}"}]
-        rows = []
+        rows: list[dict[str, Any]] = []
         for task in store.list():
             done = sum(1 for s in task.steps
                        if s.state.value == "succeeded")
@@ -116,10 +118,10 @@ def _missions_info(jarvis: Any) -> Any:
             tasks=getattr(jarvis, "tasks", None),
             notifier=getattr(jarvis, "notifier", None),
             policy=policy,
-            system_state=_safe(
-                lambda: world.system_state, None),
-            emergency_engaged=_safe(
-                lambda: bool(policy._emergency_stop()), False),
+            system_state=(getattr(world, "system_state", None)
+                          if world is not None else None),
+            emergency_engaged=(bool(policy._emergency_stop())
+                               if policy is not None else False),
             proposals=getattr(jarvis, "missions", None)))
     return _safe(_read, {"status": "unknown"})
 
@@ -129,14 +131,15 @@ def _approvals(policy: Any) -> list[dict[str, Any]]:
         records = getattr(policy, "approvals", None)
         if not isinstance(records, dict):
             return []
-        out = []
-        for token, record in records.items():
+        out: list[dict[str, Any]] = []
+        for token, record in cast(dict[Any, Any], records).items():
             if not isinstance(record, dict):
                 continue
-            if record.get("status") != "pending":
+            record_data = cast(dict[str, Any], record)
+            if record_data.get("status") != "pending":
                 continue
-            out.append({"action": str(record.get("action", ""))[:120],
-                        "requested_at": record.get("requested_at", 0.0),
+            out.append({"action": str(record_data.get("action", ""))[:120],
+                        "requested_at": record_data.get("requested_at", 0.0),
                         "token_hint": str(token)[:8] + "…"})
         return out[:10]
     return _safe(_read, [])
@@ -163,7 +166,7 @@ def _models_info(jarvis: Any) -> dict[str, Any]:
                                        resolve_selection)
         cfg = getattr(jarvis, "config", None)
         selection = resolve_selection(cfg)
-        backends = []
+        backends: list[dict[str, Any]] = []
         for spec in configured_backends(cfg):
             alive = False
             count = 0
@@ -188,7 +191,8 @@ def _models_info(jarvis: Any) -> dict[str, Any]:
             "backends": backends,
             "selection": {kind: f"{name}:{model}"
                           for kind, (name, model) in selection.items()},
-            "local_only": bool(getattr(cfg.policy, "local_only", True))
+            "local_only": bool(getattr(getattr(cfg, "policy", None),
+                                       "local_only", True))
             if cfg is not None else True,
         }
     return _safe(_snapshot, {"status": "unknown"})
@@ -200,7 +204,7 @@ def build_board(jarvis: Any) -> dict[str, Any]:
         home = _home(jarvis)
         policy = getattr(jarvis, "policy", None)
         events = getattr(jarvis, "events", None)
-        snapshot = {
+        snapshot: dict[str, Any] = {
             "board": BOARD_VERSION,
             "generated_at": time.time(),
             "service": _service_info(home),
@@ -216,12 +220,14 @@ def build_board(jarvis: Any) -> dict[str, Any]:
             "security": _security_info(home),
             "events": _safe(lambda: {
                 "count": events.count(),
-                "types": events.types()}, {"status": "unknown"}),
+                "types": events.types()}, {"status": "unknown"})
+            if events is not None else {"status": "unknown"},
             "policy": {
                 "emergency": _safe(
-                    lambda: bool(policy._emergency_stop()), "unknown"),
-                "conflicts": _safe(lambda: policy.conflicts(),
-                                   "unknown"),
+                    lambda: bool(policy._emergency_stop()), "unknown")
+                if policy is not None else "unknown",
+                "conflicts": _safe(lambda: policy.conflicts(), "unknown")
+                if policy is not None else "unknown",
             },
         }
         return _scrub(snapshot)

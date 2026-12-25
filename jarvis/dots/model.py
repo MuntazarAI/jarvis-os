@@ -21,6 +21,14 @@ from ..core.types import new_id, now
 DOT_SCHEMA_VERSION = 1
 
 
+def _empty_str_list() -> list[str]:
+    return []
+
+
+def _empty_dict() -> dict[str, Any]:
+    return {}
+
+
 class DotStatus(str, Enum):
     CREATED = "created"
     READY = "ready"
@@ -79,12 +87,12 @@ class Checkpoint:
     status: str = ""
     task_id: str = ""
     task_state: str = ""
-    completed_work: list[str] = field(default_factory=list)
-    pending_work: list[str] = field(default_factory=list)
-    evidence_refs: list[str] = field(default_factory=list)
-    operation_refs: list[str] = field(default_factory=list)
-    budgets: dict[str, Any] = field(default_factory=dict)
-    failures: list[str] = field(default_factory=list)
+    completed_work: list[str] = field(default_factory=_empty_str_list)
+    pending_work: list[str] = field(default_factory=_empty_str_list)
+    evidence_refs: list[str] = field(default_factory=_empty_str_list)
+    operation_refs: list[str] = field(default_factory=_empty_str_list)
+    budgets: dict[str, Any] = field(default_factory=_empty_dict)
+    failures: list[str] = field(default_factory=_empty_str_list)
     uncertain: bool = False
     created_at: float = field(default_factory=now)
     schema_version: int = DOT_SCHEMA_VERSION
@@ -140,32 +148,32 @@ class Dot:
     priority: int = 5
     created_at: float = field(default_factory=now)
     updated_at: float = field(default_factory=now)
-    workspace: dict[str, Any] = field(default_factory=dict)
-    memory_refs: list[str] = field(default_factory=list)
-    tools: list[str] = field(default_factory=list)
-    permitted_tools: list[str] = field(default_factory=list)  # Explicit tool allowlist
-    skills: list[str] = field(default_factory=list)
-    permissions: list[str] = field(default_factory=list)
-    trigger_subscriptions: list[str] = field(default_factory=list)
-    task_ids: list[str] = field(default_factory=list)
+    workspace: dict[str, Any] = field(default_factory=_empty_dict)
+    memory_refs: list[str] = field(default_factory=_empty_str_list)
+    tools: list[str] = field(default_factory=_empty_str_list)
+    permitted_tools: list[str] = field(default_factory=_empty_str_list)  # Explicit tool allowlist
+    skills: list[str] = field(default_factory=_empty_str_list)
+    permissions: list[str] = field(default_factory=_empty_str_list)
+    trigger_subscriptions: list[str] = field(default_factory=_empty_str_list)
+    task_ids: list[str] = field(default_factory=_empty_str_list)
     checkpoint: dict[str, Any] | None = None
     progress: float = 0.0
-    evidence_refs: list[str] = field(default_factory=list)
-    trace_refs: list[str] = field(default_factory=list)
-    failures: list[str] = field(default_factory=list)
+    evidence_refs: list[str] = field(default_factory=_empty_str_list)
+    trace_refs: list[str] = field(default_factory=_empty_str_list)
+    failures: list[str] = field(default_factory=_empty_str_list)
     schema_version: int = DOT_SCHEMA_VERSION
-    metadata: dict[str, Any] = field(default_factory=dict)
+    metadata: dict[str, Any] = field(default_factory=_empty_dict)
 
     # OpenDots: Dot computer assignment
     computer_id: str = ""  # Assigned Dot computer (OpenBot-style)
-    computer_config: dict[str, Any] = field(default_factory=dict)
+    computer_config: dict[str, Any] = field(default_factory=_empty_dict)
 
     # OpenDots: Space membership (workspace)
     space_id: str = ""
 
     # OpenDots: Ask → Browse → Approve → Save workflow
     ask_before_act: bool = False  # Require human approval before actions
-    require_approval_for: list[str] = field(default_factory=list)  # Specific actions needing approval
+    require_approval_for: list[str] = field(default_factory=_empty_str_list)  # Specific actions needing approval
 
     def transition(self, to_status: DotStatus) -> None:
         validate_transition(self.status, to_status)

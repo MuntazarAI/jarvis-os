@@ -7,21 +7,18 @@ matching relevant events to subscribed Dots.
 
 from __future__ import annotations
 
-import os
-from dataclasses import dataclass, field
-from typing import Any
+from dataclasses import dataclass
+from typing import Any, cast
 
 from ..core.types import TaskState, new_id, now
 from .computer import DotComputer
 from .model import (
     DOT_SCHEMA_VERSION,
-    Checkpoint,
     Dot,
     DotStatus,
     InvalidTransition,
-    validate_transition,
 )
-from .space import Space, SpacePage
+from .space import Space
 
 TERMINAL_STATES = frozenset(
     {DotStatus.COMPLETED, DotStatus.FAILED, DotStatus.STOPPED})
@@ -46,13 +43,20 @@ class DotDependencies:
 def _scrub(value: Any) -> Any:
     """Remove secret-looking material before persistence."""
     if isinstance(value, dict):
-        return {k: _scrub(v) for k, v in value.items()
-                if "password" not in k.lower()
-                and "secret" not in k.lower()
-                and "token" not in k.lower()
-                and "credential" not in k.lower()}
+        scrubbed: dict[Any, Any] = {}
+        for key, item in cast(dict[Any, Any], value).items():
+            if not isinstance(key, str):
+                scrubbed[key] = _scrub(item)
+                continue
+            lowered = key.lower()
+            if ("password" not in lowered
+                    and "secret" not in lowered
+                    and "token" not in lowered
+                    and "credential" not in lowered):
+                scrubbed[key] = _scrub(item)
+        return scrubbed
     if isinstance(value, list):
-        return [_scrub(v) for v in value]
+        return [_scrub(v) for v in cast(list[Any], value)]
     # Content length is bounded at input time, not by rewriting what was
     # stored: a silently truncated goal comes back as the real goal.
     return value
@@ -93,9 +97,12 @@ class DotManager:
             return 0
         if not isinstance(data, dict):
             return 0
+        data = cast(dict[str, Any], data)
         from .schedule import DotSchedule
         count = 0
-        for dot_id, raw in (data.get("dots") or {}).items():
+        dots_data = cast(dict[str, dict[str, Any]],
+                         data.get("dots") or {})
+        for dot_id, raw in dots_data.items():
             try:
                 dot = Dot.from_dict(raw)
             except Exception:
@@ -103,7 +110,9 @@ class DotManager:
             dot.dot_id = dot_id
             self.dots[dot_id] = dot
             count += 1
-        for sid, raw in (data.get("schedules") or {}).items():
+        schedules_data = cast(dict[str, dict[str, Any]],
+                              data.get("schedules") or {})
+        for sid, raw in schedules_data.items():
             try:
                 sched = DotSchedule.from_dict(raw)
             except Exception:
@@ -518,9 +527,14 @@ class DotManager:
                 raise InvalidTransition(
                     f"dot {dot_id} in {dot.status.value} needs no recovery; "
                     f"use pause/resume instead")
-        past = {"status": dot.status.value, "progress": dot.progress,
-                "failures": list(dot.failures),
-                "checkpoint": dot.checkpoint, "at": now(), "reason": reason}
+        past: dict[str, Any] = {
+            "status": dot.status.value,
+            "progress": dot.progress,
+            "failures": list(dot.failures),
+            "checkpoint": dot.checkpoint,
+            "at": now(),
+            "reason": reason,
+        }
         dot.metadata.setdefault("past_runs", []).append(_scrub(past))
         dot.failures.clear()
         dot.progress = 0.0
@@ -636,7 +650,7 @@ class DotManager:
         tasks = self.deps.tasks
         if tasks is None:
             return {}
-        out = {}
+        out: dict[str, str] = {}
         for task_id in dot.task_ids:
             task = tasks.tasks.get(task_id)
             if task is not None:

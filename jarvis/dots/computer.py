@@ -41,12 +41,12 @@ class DotComputer:
 
     # Network access (bounded, PolicyEngine-gated)
     network_enabled: bool = False
-    allowed_domains: list[str] = field(default_factory=list)
-    blocked_domains: list[str] = field(default_factory=list)
+    allowed_domains: list[str] = field(default_factory=lambda: list[str]())
+    blocked_domains: list[str] = field(default_factory=lambda: list[str]())
 
     # Tool access (bounded, PolicyEngine-gated)
-    allowed_tools: list[str] = field(default_factory=list)
-    blocked_tools: list[str] = field(default_factory=list)
+    allowed_tools: list[str] = field(default_factory=lambda: list[str]())
+    blocked_tools: list[str] = field(default_factory=lambda: list[str]())
 
     # Status
     status: str = "created"  # created, running, stopped, failed
@@ -55,7 +55,7 @@ class DotComputer:
     updated_at: float = field(default_factory=now)
 
     # Metadata
-    metadata: dict[str, Any] = field(default_factory=dict)
+    metadata: dict[str, Any] = field(default_factory=lambda: dict[str, Any]())
 
     def to_dict(self) -> dict[str, Any]:
         return {
