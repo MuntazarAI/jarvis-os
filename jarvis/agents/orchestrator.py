@@ -18,6 +18,7 @@ from ..core.types import new_id, now
 from .blackboard import Blackboard
 from .bus import AgentMessage, Classification, MessageBus, MessageType
 from .contract import AgentCard, AgentResult, SkillRegistry, VerificationStatus, role_cards
+from .tool_using_reasoning import MODEL_TOOL_MAX_STEPS, run_model_tool_loop
 
 #: Caps for the in-memory run records and trace lists.
 MAX_RUNS = 200
@@ -859,6 +860,76 @@ class Orchestrator:
             hypotheses = [f"possible reading: {goal[:80]}"]
             board.write("hypotheses", hypotheses[0], author="reasoning",
                         provenance="reasoning-agent", confidence=0.5)
+
+        state = a[0] if a and isinstance(a[0], dict) else {}
+        budgets = a[1] if len(a) > 1 and a[1] is not None else self.budgets
+        state.setdefault("tool_calls", 0)
+
+        router = getattr(self.ctx, "model_router", None)
+        complete = getattr(router, "complete", None)
+        if callable(complete):
+            gated: list[AgentResult] = []
+
+            def execute(proposal: Any) -> dict[str, Any]:
+                result = self._gated_tool(
+                    "reasoning", proposal.tool, dict(proposal.args),
+                    state, budgets,
+                    f"model-proposed tool call for {goal[:80]}")
+                gated.clear()
+                gated.append(result)
+                if result.success:
+                    return {"ok": True, "output": result.output}
+                error = "; ".join(str(e) for e in result.errors) \
+                    or "tool call failed"
+                return {"ok": False, "error": error}
+
+            context = (
+                f"Evidence ({len(evidence)}): "
+                f"{'; '.join(str(e)[:200] for e in evidence[:5]) or 'none'} | "
+                f"Hypotheses ({len(hypotheses)}): "
+                f"{'; '.join(str(h)[:200] for h in hypotheses[:5])}")
+            loop = run_model_tool_loop(
+                complete, goal, execute, max_steps=MODEL_TOOL_MAX_STEPS,
+                context=context)
+            failed = gated[-1] if gated and not gated[-1].success else None
+            if failed is not None:
+                return failed
+            steps = loop.get("steps") or []
+            successful = sum(
+                1 for step in steps
+                if isinstance(step, dict) and step.get("ok"))
+            if successful > 0:
+                stop_reason = loop.get("stop_reason") or ""
+                error = loop.get("error") or loop.get("failure") or ""
+                trace = (
+                    f"goal: {goal} | evidence items: {len(evidence)} | "
+                    f"alternatives kept: {len(hypotheses)} | "
+                    f"successful tool steps: {successful} | "
+                    f"stop_reason: {stop_reason}")
+                if error:
+                    trace += f" | error: {error}"
+                board.write("decisions",
+                            {"trace": trace, "tool_steps": steps},
+                            author="reasoning",
+                            provenance="reasoning-agent", confidence=0.6)
+                uncertainties = ["alternatives not exhaustively explored"]
+                if stop_reason in ("invalid_proposal", "model_error"):
+                    uncertainties.append(
+                        f"model loop error ({stop_reason}): "
+                        f"{error or stop_reason}")
+                elif stop_reason == "step_limit":
+                    uncertainties.append(
+                        f"model tool loop hit the step limit "
+                        f"({MODEL_TOOL_MAX_STEPS} steps)")
+                return self._ok(
+                    "reasoning", task_id,
+                    {"trace": trace, "tool_steps": steps,
+                     "final": loop.get("final", "")},
+                    evidence=evidence[:5],
+                    assumptions=[
+                        "model-proposed tool calls validated and policy-gated"],
+                    uncertainties=uncertainties)
+
         trace = (f"goal: {goal} | evidence items: {len(evidence)} | "
                  f"alternatives kept: {len(hypotheses)}")
         board.write("decisions", {"trace": trace}, author="reasoning",

@@ -1,6 +1,6 @@
 """Agent system exports."""
 
-from .agents import Agent, AgentRegistry, PlanStep, Planner, Supervisor, default_agents
+from .agents import Agent, AgentRegistry, PlanStep, Planner, Supervisor, default_agents  # noqa: I001
 from .enhanced_planner import EnhancedPlanStep, EnhancedPlanner, plan_goal
 from .enhanced_supervisor import EnhancedSupervisor, DelegatedStep
 from .security_agent import SecurityAgent, SecurityVerdict
@@ -20,6 +20,14 @@ from .tool_using_reasoning import (
     ToolExecutor,
     ToolUsingReasoner,
     get_tool_using_reasoner,
+    MODEL_TOOL_MAX_STEPS,
+    MODEL_TOOL_SCHEMAS,
+    MODEL_TOOL_ALLOWLIST,
+    ModelToolProposalError,
+    ModelToolProposal,
+    parse_model_tool_proposal,
+    classify_model_tool_response,
+    run_model_tool_loop,
 )
 from .stark_roster_500 import (
     STARK_ROSTER_500,
@@ -60,7 +68,7 @@ from .scientific_advisor import (
     get_scientific_advisor,
 )
 
-__all__ = [
+__all__ = [  # noqa: RUF022
     "Agent",
     "AgentRegistry",
     "PlanStep",
@@ -87,6 +95,14 @@ __all__ = [
     "ToolExecutor",
     "ToolUsingReasoner",
     "get_tool_using_reasoner",
+    "MODEL_TOOL_MAX_STEPS",
+    "MODEL_TOOL_SCHEMAS",
+    "MODEL_TOOL_ALLOWLIST",
+    "ModelToolProposalError",
+    "ModelToolProposal",
+    "parse_model_tool_proposal",
+    "classify_model_tool_response",
+    "run_model_tool_loop",
     # Expanded Stark AI roster (500 agents)
     "STARK_ROSTER_500",
     "stark_roster_500_by_id",

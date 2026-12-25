@@ -18,8 +18,10 @@ conductor infrastructure. No direct tool execution bypasses governance.
 
 from __future__ import annotations
 
-import hashlib
+import json
+import math
 import time
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -444,7 +446,7 @@ class ToolExecutor:
                     }
                     step_success = True
 
-            except Exception as exc:
+            except Exception as exc:  # noqa: BLE001
                 step_error = str(exc)[:300]
                 errors.append(step_error)
                 success = False
@@ -610,14 +612,402 @@ def get_tool_using_reasoner() -> ToolUsingReasoner:
     return _tool_using_reasoner
 
 
+MODEL_TOOL_MAX_STEPS = 4
+
+MODEL_TOOL_SCHEMAS: dict[str, dict[str, Any]] = {
+    "filesystem_read": {
+        "required": {"path": "string"},
+        "optional": {"max_bytes": "integer"},
+    },
+    "filesystem_write": {
+        "required": {"path": "string", "content": "string"},
+        "optional": {"create_dirs": "boolean"},
+    },
+    "filesystem_move": {
+        "required": {"src": "string", "dest_dir": "string"},
+        "optional": {"new_name": "string"},
+    },
+    "terminal_run": {
+        "required": {"command": "string"},
+        "optional": {"timeout": "number", "cwd": "string"},
+    },
+    "python_run": {
+        "required": {"code": "string"},
+        "optional": {"timeout": "number"},
+    },
+    "git_status": {
+        "required": {},
+        "optional": {"repo": "string"},
+    },
+    "system_probe": {
+        "required": {},
+        "optional": {},
+    },
+    "web_fetch": {
+        "required": {"url": "string"},
+        "optional": {"timeout": "number", "max_bytes": "integer"},
+    },
+    "open_url": {
+        "required": {"url": "string"},
+        "optional": {},
+    },
+    "code_security_scan": {
+        "required": {},
+        "optional": {"target": "string"},
+    },
+}
+
+MODEL_TOOL_ALLOWLIST = frozenset(MODEL_TOOL_SCHEMAS)
+
+_OBSERVATION_MAX_CHARS = 2000
+
+
+class ModelToolProposalError(ValueError):
+    """Raised when a model-proposed tool call is malformed or disallowed."""
+
+
+@dataclass(frozen=True)
+class ModelToolProposal:
+    """A validated model-proposed tool call."""
+
+    tool: str
+    args: dict[str, Any]
+
+
+def _reject_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    """Build a JSON object, rejecting duplicate keys."""
+    obj: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in obj:
+            raise ModelToolProposalError(f"duplicate JSON key: {key!r}")
+        obj[key] = value
+    return obj
+
+
+def _reject_json_constant(value: str) -> Any:
+    """Reject non-standard JSON constants such as NaN and Infinity."""
+    raise ModelToolProposalError(f"invalid JSON constant: {value}")
+
+
+def _value_matches_type(value: Any, type_name: str) -> bool:
+    """Return whether a parsed JSON value matches a schema type name."""
+    if type_name == "string":
+        return isinstance(value, str)
+    if type_name == "boolean":
+        return isinstance(value, bool)
+    if type_name == "integer":
+        return isinstance(value, int) and not isinstance(value, bool)
+    if type_name == "number":
+        if isinstance(value, bool):
+            return False
+        if isinstance(value, int):
+            return True
+        return isinstance(value, float) and math.isfinite(value)
+    raise ModelToolProposalError(f"unknown schema type: {type_name!r}")
+
+
+def parse_model_tool_proposal(text: str) -> ModelToolProposal:
+    """Parse strict raw JSON for one allowlisted model tool call."""
+    if not isinstance(text, str):
+        raise ModelToolProposalError("model tool proposal must be a string")
+    stripped = text.strip()
+    if not stripped:
+        raise ModelToolProposalError("model tool proposal is empty")
+    if stripped.startswith("```"):
+        raise ModelToolProposalError(
+            "markdown-fenced JSON is not allowed; reply with raw JSON only")
+    if not stripped.startswith("{"):
+        raise ModelToolProposalError(
+            "model tool proposal must be a single raw JSON object")
+    try:
+        data = json.loads(
+            stripped,
+            object_pairs_hook=_reject_duplicate_keys,
+            parse_constant=_reject_json_constant,
+        )
+    except ModelToolProposalError:
+        raise
+    except (json.JSONDecodeError, ValueError, RecursionError) as exc:
+        raise ModelToolProposalError(f"invalid JSON: {exc}") from exc
+    if not isinstance(data, dict):
+        raise ModelToolProposalError("model tool proposal must be a JSON object")
+
+    expected_keys = {"tool", "args"}
+    keys = set(data)
+    missing_top = expected_keys - keys
+    if missing_top:
+        raise ModelToolProposalError(
+            f"missing top-level key(s): {', '.join(sorted(missing_top))}")
+    extra_top = keys - expected_keys
+    if extra_top:
+        raise ModelToolProposalError(
+            f"extra top-level key(s): {', '.join(sorted(extra_top))}")
+
+    tool = data["tool"]
+    if not isinstance(tool, str) or not tool.strip():
+        raise ModelToolProposalError("'tool' must be a non-empty string")
+    if tool not in MODEL_TOOL_SCHEMAS:
+        raise ModelToolProposalError(f"tool not allowlisted: {tool!r}")
+
+    args = data["args"]
+    if not isinstance(args, dict):
+        raise ModelToolProposalError("'args' must be a JSON object")
+
+    schema = MODEL_TOOL_SCHEMAS[tool]
+    required = schema["required"]
+    optional = schema["optional"]
+    allowed = set(required) | set(optional)
+    missing_args = sorted(set(required) - set(args))
+    if missing_args:
+        raise ModelToolProposalError(
+            f"missing required args for {tool}: {', '.join(missing_args)}")
+    extra_args = sorted(set(args) - allowed)
+    if extra_args:
+        raise ModelToolProposalError(
+            f"unexpected args for {tool}: {', '.join(extra_args)}")
+    for arg_name in sorted(args):
+        type_name = required[arg_name] if arg_name in required else optional[arg_name]
+        if not _value_matches_type(args[arg_name], type_name):
+            raise ModelToolProposalError(
+                f"arg {arg_name!r} for {tool} must be {type_name}")
+    return ModelToolProposal(tool=tool, args=args)
+
+
+def classify_model_tool_response(text: str) -> tuple[str, Any]:
+    """Classify a model reply as a tool proposal, final prose, or invalid."""
+    if not isinstance(text, str):
+        return ("invalid", "model response must be a string")
+    stripped = text.strip()
+    if not stripped:
+        return ("invalid", "empty model response")
+    if stripped.startswith(("{", "[", "```")):
+        try:
+            return ("tool", parse_model_tool_proposal(stripped))
+        except ModelToolProposalError as exc:
+            return ("invalid", str(exc))
+    return ("final", stripped)
+
+
+def _build_model_tool_system_prompt() -> str:
+    """Build instructions and strict schemas for the model tool loop."""
+    lines = [
+        "You are JARVIS's tool-using reasoning layer.",
+        ('To call a tool, reply with ONLY raw JSON of the form '
+         '{"tool":"<name>","args":{...}}.'),
+        ("Reply with plain prose only when finished; never wrap JSON in "
+         "markdown fences or add prose around it."),
+        "Use only the allowlisted tools and exact args listed below.",
+        "Allowlisted tools and strict arg schemas:",
+    ]
+    for name in sorted(MODEL_TOOL_SCHEMAS):
+        schema = MODEL_TOOL_SCHEMAS[name]
+        required = ", ".join(
+            f"{key}:{kind}" for key, kind in schema["required"].items()
+        ) or "none"
+        optional = ", ".join(
+            f"{key}:{kind}" for key, kind in schema["optional"].items()
+        ) or "none"
+        lines.append(f"- {name}: required({required}); optional({optional})")
+    return "\n".join(lines)
+
+
+def _build_model_tool_prompt(goal: str, context: str,
+                             observations: list[str]) -> str:
+    """Build the per-turn prompt with goal, context, and observations."""
+    parts = [f"Goal: {goal}"]
+    if context:
+        parts.append(f"Context:\n{context}")
+    if observations:
+        prior = "\n".join(
+            f"{index}. {observation}"
+            for index, observation in enumerate(observations, start=1)
+        )
+    else:
+        prior = "(none yet)"
+    parts.append(f"Prior observations:\n{prior}")
+    parts.append(
+        'Next action: reply with ONLY raw JSON {"tool":"<name>","args":{...}} '
+        "or plain prose if finished."
+    )
+    return "\n\n".join(parts)
+
+
+def _model_loop_result(*, ok: bool, stop_reason: str,
+                       steps: list[dict[str, Any]],
+                       observations: list[str], final: str = "",
+                       error: str = "",
+                       failure: dict[str, Any] | None = None,
+                       tool_calls: int = 0) -> dict[str, Any]:
+    """Build the uniform result payload for the model tool loop."""
+    return {
+        "ok": ok,
+        "stop_reason": stop_reason,
+        "steps": steps,
+        "observations": observations,
+        "final": final,
+        "error": error,
+        "failure": failure,
+        "tool_calls": tool_calls,
+    }
+
+
+def run_model_tool_loop(
+    complete: Callable[..., dict[str, Any]],
+    goal: str,
+    execute: Callable[[ModelToolProposal], dict[str, Any]],
+    *,
+    max_steps: int = MODEL_TOOL_MAX_STEPS,
+    context: str = "",
+) -> dict[str, Any]:
+    """Run a bounded model-proposed tool-call loop."""
+    steps: list[dict[str, Any]] = []
+    observations: list[str] = []
+    tool_calls = 0
+
+    if max_steps < 1:
+        return _model_loop_result(
+            ok=False,
+            stop_reason="invalid_max_steps",
+            steps=steps,
+            observations=observations,
+            error="max_steps must be at least 1",
+        )
+
+    system = _build_model_tool_system_prompt()
+    for _ in range(max_steps):
+        prompt = _build_model_tool_prompt(goal, context, observations)
+        try:
+            response = complete(task="reasoning", prompt=prompt, system=system)
+        except Exception as exc:  # noqa: BLE001
+            return _model_loop_result(
+                ok=False,
+                stop_reason="model_error",
+                steps=steps,
+                observations=observations,
+                error=f"{type(exc).__name__}: {exc}",
+                tool_calls=tool_calls,
+            )
+        if not isinstance(response, dict):
+            return _model_loop_result(
+                ok=False,
+                stop_reason="model_error",
+                steps=steps,
+                observations=observations,
+                error=f"model returned {type(response).__name__}, expected dict",
+                tool_calls=tool_calls,
+            )
+        if not response.get("ok"):
+            return _model_loop_result(
+                ok=False,
+                stop_reason="model_error",
+                steps=steps,
+                observations=observations,
+                error=str(response.get("error") or "model call failed"),
+                tool_calls=tool_calls,
+            )
+        text = response.get("text")
+        if not isinstance(text, str):
+            return _model_loop_result(
+                ok=False,
+                stop_reason="model_error",
+                steps=steps,
+                observations=observations,
+                error=str(response.get("error") or "model returned no text"),
+                tool_calls=tool_calls,
+            )
+
+        kind, payload = classify_model_tool_response(text)
+        if kind == "final":
+            return _model_loop_result(
+                ok=True,
+                stop_reason="final",
+                steps=steps,
+                observations=observations,
+                final=payload,
+                tool_calls=tool_calls,
+            )
+        if kind == "invalid":
+            return _model_loop_result(
+                ok=False,
+                stop_reason="invalid_proposal",
+                steps=steps,
+                observations=observations,
+                error=str(payload),
+                tool_calls=tool_calls,
+            )
+
+        proposal: ModelToolProposal = payload
+        tool_calls += 1
+        try:
+            raw_result = execute(proposal)
+        except Exception as exc:  # noqa: BLE001
+            raw_result = {
+                "ok": False,
+                "error": f"{type(exc).__name__}: {exc}",
+            }
+        if not isinstance(raw_result, dict):
+            raw_result = {
+                "ok": False,
+                "error": (
+                    f"execute returned {type(raw_result).__name__}, "
+                    "expected dict"
+                ),
+            }
+        ok = bool(raw_result.get("ok"))
+        output = raw_result.get("output")
+        error_text = raw_result.get("error")
+        steps.append({
+            "tool": proposal.tool,
+            "args": proposal.args,
+            "ok": ok,
+            "output": output or error_text,
+        })
+        if not ok:
+            return _model_loop_result(
+                ok=False,
+                stop_reason="tool_failed",
+                steps=steps,
+                observations=observations,
+                error=str(error_text or f"tool {proposal.tool} failed"),
+                failure=raw_result,
+                tool_calls=tool_calls,
+            )
+
+        try:
+            dumped_output = json.dumps(output, default=str)
+        except Exception as exc:  # noqa: BLE001
+            dumped_output = f"<unserializable: {type(exc).__name__}: {exc}>"
+        observation = (
+            f"{proposal.tool}({json.dumps(proposal.args, default=str, sort_keys=True)})"
+            f" -> {dumped_output}"
+        )
+        observations.append(observation[:_OBSERVATION_MAX_CHARS])
+
+    return _model_loop_result(
+        ok=True,
+        stop_reason="step_limit",
+        steps=steps,
+        observations=observations,
+        tool_calls=tool_calls,
+    )
+
+
 __all__ = [
+    "MODEL_TOOL_ALLOWLIST",
+    "MODEL_TOOL_MAX_STEPS",
+    "MODEL_TOOL_SCHEMAS",
+    "ModelToolProposal",
+    "ModelToolProposalError",
     "ToolCapability",
-    "ToolSelection",
-    "ToolExecutionPlan",
-    "ToolExecutionResult",
     "ToolCapabilityMatcher",
+    "ToolExecutionPlan",
     "ToolExecutionPlanner",
+    "ToolExecutionResult",
     "ToolExecutor",
+    "ToolSelection",
     "ToolUsingReasoner",
+    "classify_model_tool_response",
     "get_tool_using_reasoner",
+    "parse_model_tool_proposal",
+    "run_model_tool_loop",
 ]
