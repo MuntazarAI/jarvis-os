@@ -12,6 +12,12 @@ from .backends import (BackendSpec, build_client, configured_backends,
                        resolve_selection)
 
 
+# Backends that only prove local inference works (llama2.c's tiny
+# stories checkpoint). They stay usable as a smoke/liveness path but
+# must never answer ahead of a real generative model.
+SMOKE_ONLY_BACKEND_TYPES = frozenset({"llama2c"})
+
+
 # -- registry / router -----------------------------------------------------
 @dataclass
 class Model:
@@ -240,42 +246,92 @@ class ModelRouter:
             candidates = [m for m in candidates if m.local]
         return candidates
 
+    def _is_smoke_only(self, model: Model) -> bool:
+        """True when the model sits on a smoke-test-only backend."""
+        spec = self._specs().get(model.backend)
+        backend_type = spec.type if spec is not None else model.backend
+        return backend_type in SMOKE_ONLY_BACKEND_TYPES
+
     def _rank(self, model: Model) -> tuple[int, float]:
-        """Selected first, then healthy generative models, then stubs."""
+        """Real models first, then smoke-only models, then stubs.
+
+        llama2.c is a liveness/smoke path: even when explicitly selected
+        or healthy, it must never outrank a real generative backend.
+        """
         selected = self._selection().get(model.kind)
-        if selected and model.backend == selected[0] and (
-                not selected[1] or model.backend_model == selected[1]):
+        is_selected = bool(selected and model.backend == selected[0] and (
+            not selected[1] or model.backend_model == selected[1]))
+        if self._is_smoke_only(model):
+            if is_selected and model.generative:
+                return (3, model.latency_ms)
+            if model.generative and model.healthy:
+                return (4, model.latency_ms)
+            if model.generative:
+                return (5, model.latency_ms)
+            return (6, model.latency_ms)
+        if is_selected:
             return (0, model.latency_ms)
         if model.generative and model.healthy:
             return (1, model.latency_ms)
         if model.generative:
             return (2, model.latency_ms)
-        return (3, model.latency_ms)
+        return (6, model.latency_ms)
+
+    def _fallback_models(self, kind: str) -> list[Model]:
+        """Kind then fast candidates, with smoke-only backends last.
+
+        Preserves the kind → fast preference among real models while
+        keeping a smoke-only entry for one kind from jumping ahead of a
+        real fast model. Non-generative stubs trail everything.
+        """
+        groups = (
+            sorted(self._candidates(kind), key=self._rank),
+            sorted(self._candidates("fast"), key=self._rank),
+        )
+        ordered: list[Model] = []
+        seen: set[str] = set()
+
+        def add(models: list[Model]) -> None:
+            for model in models:
+                if model.name not in seen:
+                    seen.add(model.name)
+                    ordered.append(model)
+
+        for models in groups:
+            add([m for m in models
+                 if m.generative and not self._is_smoke_only(m)])
+        for models in groups:
+            add([m for m in models
+                 if m.generative and self._is_smoke_only(m)])
+        for models in groups:
+            add(models)
+        return ordered
 
     def route(self, task: str) -> Model:
         kind = self.kind_for(task)
         candidates = self._candidates(kind)
         if not candidates:
-            candidates = self.registry.by_kind("fast")
-        if self.config.policy.local_only:
-            local = [m for m in candidates if m.local]
-            if local:
-                candidates = local
+            candidates = self._candidates("fast")
         if not candidates:
             raise RuntimeError(f"no model available for kind={kind}")
-        chosen = sorted(candidates, key=self._rank)[0]
+        real = [m for m in candidates
+                if m.generative and not self._is_smoke_only(m)]
+        if not real:
+            real = [m for m in self._candidates("fast")
+                    if m.generative and not self._is_smoke_only(m)]
+        chosen = sorted(real or candidates, key=self._rank)[0]
         self.history.append({"task": task[:80], "model": chosen.name,
                              "kind": kind, "at": now()})
         return chosen
 
     def fallback_chain(self, kind: str) -> list[str]:
-        """Ordered backends to try: kind → fast → local stub. Never empty.
+        """Ordered backends to try: real kind/fast, smoke, then stub.
 
-        Order is by rank, so the selected backend is always tried first.
+        Never empty. Order is by rank inside each group, so the selected
+        real backend is tried first and smoke-only models stay behind
+        real models.
         """
-        names = [m.name for m in sorted(self._candidates(kind), key=self._rank)]
-        names += [m.name for m in sorted(self._candidates("fast"), key=self._rank)
-                  if m.name not in names]
+        names = [m.name for m in self._fallback_models(kind)]
         if not names:
             names = ["local-stub"]
         if self.config.models.fallback_enabled and "local-stub" not in names:
