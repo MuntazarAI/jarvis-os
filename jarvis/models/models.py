@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -221,7 +222,9 @@ class ModelRouter:
         kind = "fast"
         low = task.lower()
         for marker, mapped in self.KIND_FOR_TASK.items():
-            if marker in low:
+            # Whole words only: "description" must not select the coding
+            # model just because it contains "script".
+            if re.search(rf"\b{re.escape(marker)}\b", low):
                 kind = mapped
                 break
         return kind
@@ -279,9 +282,16 @@ class ModelRouter:
             names.append("local-stub")
         return names
 
-    def complete(self, task: str, prompt: str, system: str = "",
-                 images: list[str] | None = None) -> dict[str, Any]:
-        """Route then generate. Tries each healthy candidate in rank order."""
+    def complete(self, task: str, prompt: str = "", system: str = "",
+                 images: list[str] | None = None,
+                 messages: list[dict[str, str]] | None = None) -> dict[str, Any]:
+        """Route then generate. Tries each healthy candidate in rank order.
+
+        `messages` (chat form: system + turns + user) is preferred when
+        the backend supports a chat call — small models follow chat
+        turns far better than a flattened transcript. `prompt` is the
+        flat fallback and the path for images and non-chat backends.
+        """
         kind = self.kind_for(task)
         tried: list[str] = []
         for name in self.fallback_chain(kind):
@@ -296,11 +306,17 @@ class ModelRouter:
                 tried.append(f"{name}: no client")
                 continue
             try:
-                result = client.generate(
-                    prompt, model=model.backend_model or model.name,
-                    system=system,
-                    options={"num_predict": self.config.models.llm_max_tokens},
-                    images=images if model.kind == "vision" else None)
+                chat = getattr(client, "chat", None)
+                if messages and chat is not None and not images:
+                    result = chat(
+                        messages, model=model.backend_model or model.name,
+                        options={"num_predict": self.config.models.llm_max_tokens})
+                else:
+                    result = client.generate(
+                        prompt, model=model.backend_model or model.name,
+                        system=system,
+                        options={"num_predict": self.config.models.llm_max_tokens},
+                        images=images if model.kind == "vision" else None)
             except Exception as exc:
                 tried.append(f"{name}: {type(exc).__name__}")
                 continue
