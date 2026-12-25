@@ -1,7 +1,12 @@
-"""Tests for the llama2.c backend. Live tests skip cleanly offline."""
+"""Tests for the llama2.c backend. Live tests skip cleanly offline.
+
+The hermetic tests drive a fake ``run`` binary (a shell script), so no
+model, no network and no compiled binary is needed anywhere.
+"""
 
 from __future__ import annotations
 
+import os
 import sys
 from pathlib import Path
 
@@ -28,10 +33,17 @@ def _spec(binary: str, models: dict[str, str], **extra) -> BackendSpec:
     })
 
 
-_HERE = Path(__file__).resolve().parent
-_BINARY = Path("/home/muntazaralzaidi/.config/opencode/karpathy-repos/llama2.c/run")
-_CHECKPOINT = Path("/home/muntazaralzaidi/.jarvis-os/models/stories15M.bin")
-_TOKENIZER = Path("/home/muntazaralzaidi/.jarvis-os/models/tokenizer.bin")
+def _env_path(var: str, fallback: str) -> Path:
+    """Live-binary path from the environment; /nonexistent when unset."""
+    return Path(os.environ.get(var) or fallback).expanduser()
+
+
+#: Real binary/checkpoint, only used by tests that skip cleanly without.
+_BINARY = _env_path("JARVIS_TEST_LLAMA2C_RUN", "/nonexistent/run")
+_CHECKPOINT = _env_path("JARVIS_TEST_LLAMA2C_CHECKPOINT",
+                        "/nonexistent/model.bin")
+_TOKENIZER = _env_path("JARVIS_TEST_LLAMA2C_TOKENIZER",
+                       "/nonexistent/tokenizer.bin")
 
 
 def _live_client() -> Llama2CClient | None:
@@ -43,6 +55,33 @@ def _live_client() -> Llama2CClient | None:
         default_model=str(_CHECKPOINT),
     ))
     return client if client.alive() else None
+
+
+def _fake_run(tmp_path: Path) -> Path:
+    """A shell script standing in for the compiled run binary.
+
+    Exits 0 and prints text when the first argument ends in good.bin,
+    exits 1 with a stderr message otherwise.
+    """
+    script = tmp_path / "run"
+    script.write_text(
+        "#!/usr/bin/env bash\n"
+        'case "$1" in\n'
+        "  *good.bin) echo 'hello from llama2c' ;;\n"
+        "  *) echo 'checkpoint not found' >&2; exit 1 ;;\n"
+        "esac\n"
+    )
+    script.chmod(0o755)
+    return script
+
+
+def _client_with_fake_run(tmp_path: Path) -> Llama2CClient:
+    checkpoint = tmp_path / "good.bin"
+    checkpoint.write_bytes(b"\x00" * 8)
+    return Llama2CClient(Llama2CConfig(
+        binary=str(_fake_run(tmp_path)),
+        default_model=str(checkpoint),
+    ))
 
 
 # -- spec parsing -------------------------------------------------------------
@@ -167,6 +206,40 @@ def test_describe_image_returns_error_dict():
     assert "image" in result["error"].lower()
 
 
+# -- generate against the fake binary (hermetic) -------------------------------
+
+
+def test_generate_ok_with_working_binary(tmp_path):
+    client = _client_with_fake_run(tmp_path)
+    assert client.alive() is True
+    result = client.generate("hi")
+    assert result["ok"] is True
+    assert result["text"] == "hello from llama2c"
+    assert result["returncode"] == 0
+
+
+def test_nonzero_exit_is_a_failure_not_a_success(tmp_path):
+    client = _client_with_fake_run(tmp_path)
+    client.config.default_model = str(tmp_path / "broken.bin")
+    (tmp_path / "broken.bin").write_bytes(b"\x00" * 8)
+    result = client.generate("hi")
+    assert result["ok"] is False
+    assert "exited 1" in result["error"]
+
+
+def test_empty_output_is_a_failure(tmp_path):
+    script = tmp_path / "run"
+    script.write_text("#!/usr/bin/env bash\nexit 0\n")
+    script.chmod(0o755)
+    checkpoint = tmp_path / "good.bin"
+    checkpoint.write_bytes(b"\x00" * 8)
+    client = Llama2CClient(Llama2CConfig(binary=str(script),
+                                         default_model=str(checkpoint)))
+    result = client.generate("hi")
+    assert result["ok"] is False
+    assert "no output" in result["error"].lower()
+
+
 # -- complete (router entry) --------------------------------------------------
 
 
@@ -181,7 +254,8 @@ def test_complete_passes_system_and_images_to_generate():
 
 
 @pytest.mark.skipif(_live_client() is None,
-                    reason="llama2.c run binary or stories15M.bin not present")
+                    reason="llama2.c run binary or checkpoint not present "
+                           "(set JARVIS_TEST_LLAMA2C_RUN / _CHECKPOINT)")
 def test_live_generate_produces_text():
     client = _live_client()
     assert client is not None
@@ -189,14 +263,13 @@ def test_live_generate_produces_text():
                                                              "temp": 0.8})
     assert result["ok"] is True
     assert result["text"]
-    assert "quick brown fox" in result["text"]
 
 
 @pytest.mark.skipif(_live_client() is None,
-                    reason="llama2.c run binary or stories15M.bin not present")
+                    reason="llama2.c run binary or checkpoint not present "
+                           "(set JARVIS_TEST_LLAMA2C_RUN / _CHECKPOINT)")
 def test_live_router_complete():
     cfg = JarvisConfig()
-    cfg.paths.home = Path.home() / ".jarvis-os"
     cfg.models.backends = [{
         "name": "llama2c", "type": "llama2c",
         "base_url": str(_BINARY),

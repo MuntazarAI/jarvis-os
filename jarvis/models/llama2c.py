@@ -105,10 +105,10 @@ class Llama2CClient:
                  images: list[str] | None = None,
                  timeout: float | None = None) -> dict[str, Any]:
         """Run inference via the compiled run binary. Returns a dict."""
-        if not self.alive():
-            return {"ok": False, "error": "llama2.c run binary not available"}
         if images:
             return {"ok": False, "error": "llama2.c does not support images"}
+        if not self.alive():
+            return {"ok": False, "error": "llama2.c run binary not available"}
 
         checkpoint = os.path.expanduser(model or self.config.default_model or "")
         if not checkpoint or not Path(checkpoint).exists():
@@ -140,18 +140,30 @@ class Llama2CClient:
                 cmd, capture_output=True, text=True,
                 timeout=timeout or self.config.timeout,
             )
-            return {
-                "ok": True,
-                "text": result.stdout.strip(),
-                "model": checkpoint,
-                "stderr": result.stderr.strip(),
-                "returncode": result.returncode,
-            }
         except subprocess.TimeoutExpired as exc:
             return {"ok": False,
                     "error": f"llama2.c timeout after {exc.timeout}s"}
         except OSError as exc:  # noqa: BLE001
             return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+        # A non-zero exit or empty output is a failure, never a success:
+        # ok=False lets the router fall through to the next backend.
+        if result.returncode != 0:
+            detail = (result.stderr or result.stdout or "").strip()[:200]
+            return {"ok": False,
+                    "error": f"llama2.c exited {result.returncode}"
+                             + (f": {detail}" if detail else ""),
+                    "returncode": result.returncode}
+        text = result.stdout.strip()
+        if not text:
+            return {"ok": False, "error": "llama2.c produced no output",
+                    "returncode": result.returncode}
+        return {
+            "ok": True,
+            "text": text,
+            "model": checkpoint,
+            "stderr": result.stderr.strip(),
+            "returncode": result.returncode,
+        }
 
     def complete(self, kind: str, prompt: str, system: str = "",
                  images: list[str] | None = None) -> dict[str, Any]:
