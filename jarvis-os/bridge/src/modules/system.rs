@@ -22,8 +22,20 @@ impl ModuleHandler for SystemModule {
 }
 
 impl SystemModule {
+    /// The machine's name.
+    ///
+    /// `/etc/hostname` is optional — Fedora sets the name through
+    /// systemd — so read the kernel's own copy first and fall back.
+    fn read_hostname() -> String {
+        fs::read_to_string("/proc/sys/kernel/hostname")
+            .or_else(|_| fs::read_to_string("/etc/hostname"))
+            .unwrap_or_else(|_| "unknown".to_string())
+            .trim()
+            .to_string()
+    }
+
     async fn system_info(&self) -> Result<Value, String> {
-        let hostname = fs::read_to_string("/etc/hostname").unwrap_or_else(|_| "unknown".to_string()).trim().to_string();
+        let hostname = Self::read_hostname();
         let kernel = fs::read_to_string("/proc/sys/kernel/osrelease").unwrap_or_else(|_| "unknown".to_string()).trim().to_string();
         let os_release = Self::read_os_release()?;
         
@@ -46,7 +58,7 @@ impl SystemModule {
     }
 
     async fn hostname(&self) -> Result<Value, String> {
-        let hostname = fs::read_to_string("/etc/hostname").unwrap_or_else(|_| "unknown".to_string()).trim().to_string();
+        let hostname = Self::read_hostname();
         Ok(result_ok(serde_json::json!({"hostname": hostname})))
     }
 

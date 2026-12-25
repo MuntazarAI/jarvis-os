@@ -32,6 +32,12 @@ RestrictSUIDSGID=yes
 LockPersonality=yes
 MemoryMax=512M
 TasksMax=64
+# The socket lives in %t/jarvis-os, which does not exist on a fresh
+# machine. systemd must create it first: with ProtectSystem=strict, a
+# ReadWritePaths entry that does not exist aborts the start with
+# 226/NAMESPACE before the binary is even executed.
+RuntimeDirectory=jarvis-os
+RuntimeDirectoryMode=0700
 ReadWritePaths=%t/jarvis-os
 
 [Install]
