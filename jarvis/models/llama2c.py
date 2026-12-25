@@ -105,10 +105,10 @@ class Llama2CClient:
                  images: list[str] | None = None,
                  timeout: float | None = None) -> dict[str, Any]:
         """Run inference via the compiled run binary. Returns a dict."""
-        if not self.alive():
-            return {"ok": False, "error": "llama2.c run binary not available"}
         if images:
             return {"ok": False, "error": "llama2.c does not support images"}
+        if not self.alive():
+            return {"ok": False, "error": "llama2.c run binary not available"}
 
         checkpoint = os.path.expanduser(model or self.config.default_model or "")
         if not checkpoint or not Path(checkpoint).exists():
