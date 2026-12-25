@@ -42,7 +42,7 @@ distributed = [
     "torch>=2.15.0",
     "torchvision>=0.18.0",
     "torch-distributed>=0.1.0",
-    "ray>=2.35.0",
+    "ray>=2.61.0",
 ]
 
 [project.scripts]
