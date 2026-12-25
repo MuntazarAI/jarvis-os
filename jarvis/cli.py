@@ -658,6 +658,20 @@ def build_parser() -> argparse.ArgumentParser:
     integrate.add_argument("text", nargs="*", help="goal for integration test")
     integrate.add_argument("--json", action="store_true",
                            help="machine-readable output")
+    # Deterministic code-generation factory
+    factory = sub.add_parser("factory", help="deterministic code-generation factory")
+    factory_sub = factory.add_subparsers(dest="factory_action")
+    factory_build = factory_sub.add_parser(
+        "build", help="generate a checked artifact from a JSON spec"
+    )
+    factory_build.add_argument("--spec", required=True,
+                               help="path to the artifact JSON spec")
+    factory_build.add_argument("--out", required=True,
+                               help="output directory for generated files")
+    factory_build.add_argument("--force", action="store_true",
+                               help="overwrite differing generated files")
+    factory_build.add_argument("--json", action="store_true",
+                               help="machine-readable output")
     return parser
 
 
@@ -4921,6 +4935,51 @@ def _home_flag(raw: list[str]) -> tuple[str, str]:
     return home, ""
 
 
+def _factory_action(args: argparse.Namespace) -> int:
+    """Run `jarvis factory build` without starting the JARVIS runtime."""
+    if getattr(args, "factory_action", None) != "build":
+        print("usage: jarvis factory build --spec SPEC --out DIR "
+              "[--force] [--json]", file=sys.stderr)
+        return 2
+    from .factory import FactoryError, build_artifact, load_spec_file, write_artifact
+
+    try:
+        spec = load_spec_file(args.spec)
+        files = build_artifact(spec)
+        report = write_artifact(files, args.out, force=args.force)
+    except (FactoryError, OSError) as exc:
+        if args.json:
+            print(json.dumps({"ok": False, "error": str(exc)}, sort_keys=True))
+        else:
+            print(f"factory error: {exc}", file=sys.stderr)
+        return 1
+
+    payload = {
+        "ok": True,
+        "family": spec.family,
+        "name": spec.name,
+        "version": spec.version,
+        "files": [
+            {
+                "path": generated.path,
+                "role": generated.role,
+                "sha256": generated.sha256,
+            }
+            for generated in files
+        ],
+        "written": list(report.written),
+        "unchanged": list(report.unchanged),
+    }
+    if args.json:
+        print(json.dumps(payload, sort_keys=True))
+    else:
+        print(f"built {spec.family} artifact {spec.name} {spec.version}")
+        for generated in files:
+            state = "written" if generated.path in report.written else "unchanged"
+            print(f"  {generated.path} ({generated.role}, {state})")
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     raw = list(sys.argv[1:] if argv is None else argv)
@@ -4958,6 +5017,9 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.command == "install":
         return _install_action(args)
+
+    if args.command == "factory":
+        return _factory_action(args)
 
     try:
         jarvis = _make_jarvis(getattr(args, "home", ""))
